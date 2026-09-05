@@ -2,10 +2,8 @@
 cd $(dirname $0)
 mkdir -p ../build/host
 
-LUA_SRC=$(ls ../lua/*.c | grep -v "luac.c" | grep -v "lua.c" | tr "\n" " ")
+LUA_SRC="$(ls ../lua/*.c | grep -v "luac.c" | grep -v "lua.c" | tr "\n" " ") ../src/native/wasmoon.c"
 
-# Do not add --closure here: it renames properties, which would strip the brand the JS build puts on
-# the glue's longjmp unwind classes (see rolldown.config.ts) and turn every unwind into a Lua error.
 if [ "$1" == "dev" ];
 then
     extension=(-O0 -g3 -s ASSERTIONS=1 -s SAFE_HEAP=1 -s STACK_OVERFLOW_CHECK=2)
@@ -17,6 +15,8 @@ fi
 # `glue.wasm`.
 COMMON=(
     -s WASM=1
+    -s SUPPORT_LONGJMP=wasm
+    -I../lua
     "${extension[@]}"
     -s EXPORTED_RUNTIME_METHODS="[
         'addFunction', \
@@ -207,7 +207,14 @@ COMMON=(
         '_luaopen_debug', \
         '_luaopen_package', \
         '_luaL_openselectedlibs', \
-        '_lua_gc' \
+        '_lua_gc', \
+        '_wasmoon_pushinteger', \
+        '_wasmoon_geti', \
+        '_wasmoon_rawgeti', \
+        '_wasmoon_seti', \
+        '_wasmoon_rawseti', \
+        '_wasmoon_set_await_hook', \
+        '_wasmoon_push_jsfunction' \
     ]"
 )
 
