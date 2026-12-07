@@ -17,6 +17,8 @@ jobs:
               with:
                   submodules: recursive
             - uses: mymindstorm/setup-emsdk@v12
+              with:
+                  version: 4.0.1
             - name: Use Node.js ${{ matrix.node-version }}
               uses: actions/setup-node@v4
               with:
