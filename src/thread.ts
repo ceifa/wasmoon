@@ -333,9 +333,12 @@ export default class Thread {
             this.lua.lua_sethook(this.address, this.hookFunctionPointer, LuaEventMasks.Count, INSTRUCTION_HOOK_COUNT)
             this.timeout = timeout
         } else if (this.hookFunctionPointer) {
+            this.lua.lua_sethook(this.address, null, 0, 0)
+            // Remove it from the function table, otherwise it, and the thread it references, leak.
+            // close() can't do it once the pointer has been forgotten here.
+            this.lua.module.removeFunction(this.hookFunctionPointer)
             this.hookFunctionPointer = undefined
             this.timeout = undefined
-            this.lua.lua_sethook(this.address, null, 0, 0)
         }
     }
 
