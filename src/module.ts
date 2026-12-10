@@ -44,7 +44,7 @@ export interface LuaEmscriptenModule extends EmscriptenModule {
     removeFunction: typeof removeFunction
     setValue: typeof setValue
     getValue: typeof getValue
-    // FS, NODEFS and PATH are missing from the glue for `fs: 'none'`.
+    // FS and PATH are missing from `fs: 'none'`; NODEFS is only on the Node `fs: 'memory'` glue.
     FS: typeof FS
     // Exported by the build, since Emscripten 7 no longer hangs the backends off FS.filesystems.
     NODEFS: Emscripten.FileSystemType
@@ -331,6 +331,9 @@ function assertMountFits(live: readonly ResolvedMount[], candidate: ResolvedMoun
 }
 
 function mountHostDirectory(emscripten: LuaEmscriptenModule, { virtualPath, hostPath }: ResolvedMount): void {
+    if (!emscripten.NODEFS) {
+        throw new Error(`mounts need glue-memory-node.js, which the bundle replaced with a stub because it targets the browser`)
+    }
     emscripten.FS.mkdirTree(virtualPath)
     emscripten.FS.mount(emscripten.NODEFS, { root: hostPath }, virtualPath)
 }
@@ -405,17 +408,30 @@ export default class LuaModule extends LuaBindings {
         // streams along with the wasm one.
         const wasm = opts.wasmFile === undefined ? compileDefaultWasm(isNode, warn) : compileWasm(opts.wasmFile, isNode)
 
-        // Three glues over the one wasm, differing only in their filesystem (see
+        // Four glues over the one wasm, differing only in their filesystem and host bindings (see
         // utils/build-wasm.sh). Each is a chunk of its own, imported on demand, so a load only
-        // downloads the one it asked for -- and a browser bundle never loads the host one, which
-        // throws outside Node.
+        // downloads the one it asked for -- and a browser bundle stubs out the Node-only ones.
         const glue =
-            fs === 'host' ? import('../build/host/glue.js') : fs === 'none' ? import('../build/none/glue.js') : import('../build/glue.js')
+            fs === 'host'
+                ? import('../build/host/glue.js')
+                : fs === 'none'
+                  ? import('../build/none/glue.js')
+                  : isNode
+                    ? import('../build/memory-node/glue.js')
+                    : import('../build/glue.js')
 
-        const [{ default: init }, wasmModule] = await Promise.all([glue, wasm])
+        let [{ default: init }, wasmModule] = await Promise.all([glue, wasm])
         if (typeof init !== 'function') {
-            // The `browser` field points bundlers at a stub, since the glue only runs under Node.
-            throw new Error(`fs: 'host' needs glue-host.js, which the bundle replaced with a stub because it targets the browser`)
+            // The `browser` field points bundlers at a stub for the Node-only glues. If a browser
+            // bundle runs under a Node lookalike (jsdom, Electron renderer) with no mounts, fall
+            // back to the web memory glue instead of failing.
+            if (fs === 'memory' && mounts.length === 0) {
+                ;({ default: init } = await import('../build/glue.js'))
+            } else {
+                const glueName = fs === 'host' ? 'glue-host.js' : 'glue-memory-node.js'
+                const feature = fs === 'host' ? `fs: 'host'` : 'mounts'
+                throw new Error(`${feature} needs ${glueName}, which the bundle replaced with a stub because it targets the browser`)
+            }
         }
 
         // Without a filesystem there is no FS.init to hand stdio to, so that glue takes it directly,
