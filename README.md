@@ -43,7 +43,8 @@ try {
 
 Loading the module is the expensive part, so keep one `LuaRuntime` around and create a state per
 sandbox. `lua.close()` closes every state created from it, and both types support `using`. A state
-closed by a function its own script is calling is freed once that script has run to its end:
+closed by a function its own script is calling is freed once that script has come to its end: a
+`doStringSync` under way still returns, and a `doString` is rejected like any run left pending:
 
 ```js
 await using lua = await LuaRuntime.load()

@@ -39,10 +39,8 @@ class TableTypeExtension extends TypeExtension<TableType> {
      * Copies an object or array into a new Lua table. Handing the cache on to the values inside is
      * what makes the copy a deep one: a push that carries one copies the objects it meets, whatever
      * the state would otherwise do with them.
-     * @returns false when `target` was already copied within the same push, and what is on the
-     * stack is that table again rather than a new one.
      */
-    public push(thread: Thread, target: object, cache?: LuaPushCache): boolean {
+    public push(thread: Thread, target: object, cache?: LuaPushCache): void {
         const { module, address: L } = thread
         const ownsCache = !(cache instanceof PushCache)
         let seenMap: PushCache
@@ -56,7 +54,7 @@ class TableTypeExtension extends TypeExtension<TableType> {
             const existingSlot = seenMap.get(target)
             if (existingSlot !== undefined) {
                 module.lua_rawgeti(L, seenMap.stackIndex, existingSlot)
-                return false
+                return
             }
         }
 
@@ -98,7 +96,6 @@ class TableTypeExtension extends TypeExtension<TableType> {
                 }
             }
         }
-        return true
     }
 
     private readTableValues(thread: Thread, index: number, seenMap: LuaGetCache, table: TableType, isArray: boolean): void {

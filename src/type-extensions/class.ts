@@ -120,9 +120,11 @@ export default class ClassTypeExtension<T extends object = object> extends TypeE
         options: LuaClassOptions<T> = {},
     ) {
         super(state, classNameOf(ctor, options))
-        this.members = options.members && new Set(options.members)
 
+        // Everything that can throw from here on is inside, the reading of the options too: the
+        // name is taken by now, and only the catch below gives it back.
         try {
+            this.members = options.members && new Set(options.members)
             const { metamethods = {} } = options
             for (const key of RESERVED_METAMETHODS) {
                 if (key in metamethods) {

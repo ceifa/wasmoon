@@ -21,6 +21,7 @@ import {
     type LuaInjectName,
     type LuaLimits,
     type LuaMemoryOptions,
+    LuaReturn,
     type LuaRunOptions,
     LuaType,
     type LuaTypeDefinition,
@@ -305,10 +306,12 @@ export default class LuaState extends Thread {
         // Without this a read from a closed state returns whatever the freed memory now holds,
         // which is the one failure mode with nothing to notice it by.
         this.assertNotClosed()
-        // The first half of getGlobal, spelled out because this is one of the calls the interop
-        // benchmarks measure: a state whose globals are known to be plain goes straight to them.
-        const type =
-            this.plainGlobals && this.module.activeRun === undefined ? this.module.lua_getglobal(this.address, name) : this.getGlobal(name)
+        // getGlobal, spelled out: this is one of the calls the interop benchmarks measure, and the
+        // frame in between showed up in them.
+        const type = this.module.wasmoon_getglobal(this.address, name)
+        if (type < LuaType.None) {
+            this.throwPushedError(-type)
+        }
         try {
             return this.getValue(-1, type)
         } finally {
@@ -320,23 +323,28 @@ export default class LuaState extends Thread {
     /** Sets the value of a global variable. */
     public set(name: string, value: unknown): void {
         this.assertNotClosed()
-        // As in get: nothing to catch on a state with plain globals and no cap on its memory.
-        if (this.plainGlobals && this.memory === undefined && this.module.activeRun === undefined) {
-            this.pushValue(value)
-            this.module.lua_setglobal(this.address, name)
-            return
-        }
-        if (this.memory !== undefined) {
-            // A value that does not fit under the cap fails while it is being pushed, which only a
-            // protected call turns into an error.
-            this.callProtected(() => {
-                this.pushValue(value)
-                this.module.lua_setglobal(this.address, name)
-            })
+        if (this.memory?.max !== undefined) {
+            this.setUnderCap(name, value)
             return
         }
         this.pushValue(value)
-        this.setGlobal(name)
+        // setGlobal, spelled out as in get.
+        const status = this.module.wasmoon_setglobal(this.address, name)
+        if (status !== LuaReturn.Ok) {
+            this.throwPushedError(status)
+        }
+    }
+
+    /**
+     * {@link set} on a state with a cap on its memory, where a value that does not fit fails while
+     * it is being pushed: only a protected call turns that into an error. Apart from `set`, which
+     * stays small enough to be inlined into its callers that way.
+     */
+    private setUnderCap(name: string, value: unknown): void {
+        this.callProtected(() => {
+            this.pushValue(value)
+            this.module.lua_setglobal(this.address, name)
+        })
     }
 
     public getTable(name: string, callback: (index: number) => void): void {
@@ -365,7 +373,9 @@ export default class LuaState extends Thread {
      *
      * Called by a function that Lua is in the middle of calling, the state is closed to everything
      * from then on, but its memory is only freed once that call has unwound: the script goes on
-     * to wherever it stops by itself, with every use of the state from JS refused.
+     * to wherever it stops by itself, with every use of the state from JS refused. The call that
+     * was under way ends as its kind does: a synchronous one returns what the script returned, and
+     * an asynchronous one is rejected, as every pending run of a state that closes is.
      */
     public override close(): void {
         if (this.isClosed()) {
@@ -434,7 +444,7 @@ export default class LuaState extends Thread {
             return Promise.reject(error)
         }
         // A failed run closes its thread, which is dropped rather than put back with the idle ones.
-        return entry.thread.run(argCount, options, true).then(
+        return Thread.runDisposable(entry.thread, argCount, options).then(
             (values) => {
                 this.releaseAsyncThread(entry, false)
                 const first = values[0]

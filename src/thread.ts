@@ -75,13 +75,6 @@ export default class Thread {
      * by the state and read from there, so it means nothing on any other thread.
      */
     protected defaultLimits: LuaLimits = NO_DEFAULT_LIMITS
-    /**
-     * Whether the globals table was seen to have no metatable since the script last ran. Held by
-     * the state like {@link defaultLimits}, and what lets {@link getGlobal} and {@link setGlobal}
-     * go straight to the table: only a script gives it a metatable, so the answer holds until one
-     * runs again.
-     */
-    protected plainGlobals = false
     private closed = false
     private running = false
     private rejectRun: (() => void) | undefined
@@ -180,15 +173,9 @@ export default class Thread {
         return this.module.lua_error(L)
     }
 
-    /** Called wherever the script is about to run, which is what may change the globals table. */
-    public scriptRuns(): void {
-        this.rootThread.plainGlobals = false
-    }
-
     public resume(argCount = 0): LuaResumeResult {
         this.assertNotClosed()
         this.pendingInterrupt = undefined
-        this.rootThread.plainGlobals = false
         const module = this.module
         const dataPointer = module.resultCountScratch
         module.writePointer(dataPointer, 0)
@@ -231,11 +218,24 @@ export default class Thread {
     /**
      * Runs the function and arguments on this thread's stack to completion, as a run that an
      * `:await()` can suspend. Under the state's limits, with `options` over them.
-     * @param closeOnFailure Closes the thread when the run fails, and with it the to-be-closed
-     * variables the error left pending, for a caller that has no further use for a failed thread.
-     * Left to {@link resetThread} otherwise, which reports the error the thread stopped with.
+     *
+     * A run that fails leaves the thread as the error found it, to-be-closed variables pending,
+     * until {@link resetThread} closes them and reports the error the thread stopped with.
      */
-    public async run(argCount = 0, options?: LuaRunOptions, closeOnFailure = false): Promise<MultiReturn> {
+    public run(argCount = 0, options?: LuaRunOptions): Promise<MultiReturn> {
+        return this.runToEnd(argCount, options, false)
+    }
+
+    /**
+     * {@link run} for a thread its owner drops when the run fails, as the state does with the ones
+     * it runs chunks and async calls on: nothing is left to look at such a thread, so what the
+     * error left pending is closed here, while the limits of the run still hold for it.
+     */
+    protected static runDisposable(thread: Thread, argCount: number, options?: LuaRunOptions): Promise<MultiReturn> {
+        return thread.runToEnd(argCount, options, true)
+    }
+
+    private async runToEnd(argCount: number, options: LuaRunOptions | undefined, closeOnFailure: boolean): Promise<MultiReturn> {
         this.assertNotClosed()
         if (this.running) {
             throw new Error('the Lua thread is already running')
@@ -272,7 +272,6 @@ export default class Thread {
         const previousCanSuspend = module.stackCanSuspend
         module.activeRun = this
         module.stackCanSuspend = false
-        this.rootThread.plainGlobals = false
         try {
             // An error in a __close handler has nowhere to go: the run already failed with its own.
             module.lua_closethread(this.address, null)
@@ -323,7 +322,6 @@ export default class Thread {
             for (;;) {
                 this.assertNotClosed()
                 this.pendingInterrupt = undefined
-                this.rootThread.plainGlobals = false
                 const previousCanSuspend = module.stackCanSuspend
                 const previousRun = module.activeRun
                 module.stackCanSuspend = module.jspiSupported
@@ -348,9 +346,6 @@ export default class Thread {
                     if (module.activeRun === this) {
                         module.activeRun = undefined
                         module.stackCanSuspend = false
-                    }
-                    if (module.resumedRun === this) {
-                        module.resumedRun = undefined
                     }
                     module.stackRestore(module.mainStackPointer)
                 }
@@ -482,94 +477,79 @@ export default class Thread {
      * code, and what its `__index` raises is thrown here as the error it is.
      */
     public getGlobal(name: string): LuaType {
-        const { module, address: L } = this
-        if (this.hasPlainGlobals()) {
-            return module.lua_getglobal(L, name)
+        const type = this.module.wasmoon_getglobal(this.address, name)
+        if (type < LuaType.None) {
+            this.throwPushedError(-type)
         }
-        this.callProtected(() => void module.lua_getglobal(L, name), 0, 1)
-        return module.lua_type(L, -1)
+        return type
     }
 
     /** Pops the value on top into the global `name`, throwing what a `__newindex` on the globals table raises. */
     public setGlobal(name: string): void {
-        const { module, address: L } = this
-        if (this.hasPlainGlobals()) {
-            module.lua_setglobal(L, name)
-            return
-        }
-        this.callProtected(() => module.lua_setglobal(L, name), 1)
-    }
-
-    /**
-     * Whether a global can be reached with nothing to catch: the globals table has no metatable,
-     * and no script is running that could give it one before the next look. Asked of the state
-     * once after each time the script ran, and remembered until it runs again.
-     */
-    private hasPlainGlobals(): boolean {
-        if (this.module.activeRun !== undefined) {
-            return false
-        }
-        const root = this.rootThread
-        return root.plainGlobals || (root.plainGlobals = this.module.hasPlainGlobals(this.address))
-    }
-
-    /**
-     * Runs `body` inside a `lua_pcall`, for the Lua API calls that can raise where nothing would
-     * catch it: a metamethod of the script's, or running out of memory under a cap. What Lua
-     * raises in there is thrown as a {@link LuaError}, and what `body` throws itself is thrown as
-     * it is.
-     *
-     * `body` runs as a C function would, on a stack of its own: the top `argCount` values of this
-     * one are popped and are all it sees, at indices 1 and up, and the top `resultCount` values it
-     * leaves are pushed here in their place.
-     */
-    protected callProtected(body: () => void, argCount = 0, resultCount = 0): void {
-        const status = this.protectedCall(body, argCount, resultCount)
+        const status = this.module.wasmoon_setglobal(this.address, name)
         if (status !== LuaReturn.Ok) {
             this.throwPushedError(status)
         }
     }
 
-    /** {@link callProtected} that returns the status, with the error value left on top for the caller. */
-    private protectedCall(body: () => void, argCount: number, resultCount: number): LuaReturn {
+    /**
+     * Runs `body` inside a `lua_pcall`, for the Lua API calls that can raise where nothing would
+     * catch it: running out of memory under a cap, most of all. What Lua raises in there is thrown
+     * as a {@link LuaError}, and what `body` throws itself is thrown as it is.
+     */
+    protected callProtected(body: () => void): void {
+        const status = this.protectedCall(body, 0)
+        if (status !== LuaReturn.Ok) {
+            this.throwPushedError(status)
+        }
+    }
+
+    /**
+     * What {@link callProtected} is made of, returning the status with the error value left on top
+     * for the caller. `body` runs as a C function does, on a stack of its own: the top `argCount`
+     * values of this one are popped and are all it sees, at indices 1 and up.
+     */
+    private protectedCall(body: () => void, argCount: number): LuaReturn {
         const { module, address: L } = this
         const previous = module.protectedBody
         let thrown: { error: unknown } | undefined
-        module.protectedBody = (): number => {
+        module.protectedBody = (): void => {
             try {
                 body()
-                return resultCount
             } catch (error) {
                 if (isEmscriptenUnwind(error)) {
                     throw error
                 }
                 // Kept from crossing the Lua frames in between, which only Lua's own errors unwind.
                 thrown = { error }
-                return 0
             }
         }
-        const pointer = module.sharedFunction('protected_body', () => (): number => module.protectedBody!(), 'ii')
+        const pointer = module.sharedFunction(
+            'protected_body',
+            () => (): number => {
+                module.protectedBody!()
+                return 0
+            },
+            'ii',
+        )
         let status: LuaReturn
         try {
             module.lua_pushcclosure(L, pointer, 0)
             if (argCount > 0) {
                 module.lua_rotate(L, -(argCount + 1), 1)
             }
-            status = module.lua_pcallk(L, argCount, resultCount, 0, 0, null)
+            status = module.lua_pcallk(L, argCount, 0, 0, 0, null)
         } finally {
             module.protectedBody = previous
         }
         if (thrown !== undefined) {
-            if (status === LuaReturn.Ok && resultCount > 0) {
-                this.pop(resultCount)
-            }
             throw (thrown as { error: unknown }).error
         }
         return status
     }
 
     /** Throws the error a protected call left on top of the stack, and takes it off. */
-    private throwPushedError(status: LuaReturn): never {
+    protected throwPushedError(status: LuaReturn): never {
         try {
             this.assertOk(status)
         } finally {
@@ -582,7 +562,6 @@ export default class Thread {
     private pcall(argCount: number): void {
         const module = this.module
         this.pendingInterrupt = undefined
-        this.rootThread.plainGlobals = false
         const previousRun = module.activeRun
         const previousCanSuspend = module.stackCanSuspend
         module.activeRun = this
@@ -825,7 +804,7 @@ export default class Thread {
         this.pop()
         module.lua_pushvalue(L, index)
         let str: string | undefined
-        const status = this.protectedCall(() => void (str = module.luaL_tolstring(L, 1, null)), 1, 0)
+        const status = this.protectedCall(() => void (str = module.luaL_tolstring(L, 1, null)), 1)
         if (status === LuaReturn.Ok) {
             return str!
         }
@@ -962,7 +941,7 @@ export default class Thread {
      * counted. The deadline has no such gap.
      */
     public enterRun(options: LuaLimits | undefined, nested: boolean): () => void {
-        const outer = nested ? this.module.enclosingRun() : undefined
+        const outer = nested ? this.module.activeRun : undefined
         const limits = this.resolveLimits(options, outer)
         const previous = this.active
         // Nothing to install and nothing installed, which is every run of a state without limits.
