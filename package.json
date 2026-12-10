@@ -20,7 +20,8 @@
     },
     "browser": {
         "node:module": false,
-        "./dist/glue-host.js": false
+        "./dist/glue-host.js": false,
+        "./dist/glue-memory-node.js": false
     },
     "sideEffects": [
         "./dist/web.js"
