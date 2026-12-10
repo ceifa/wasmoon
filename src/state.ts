@@ -109,6 +109,7 @@ export default class LuaState extends Thread {
     public readonly gc: LuaGarbageCollector
 
     private readonly allocatorFunctionPointer: number | undefined
+    private readonly idleAsyncThreads: { thread: Thread; reference: number }[] = []
 
     public constructor(cmodule: LuaModule, options: CreateStateOptions = {}) {
         const { libs = true, objects = 'proxy', inject = false, memory, limits, gc, onWarn } = options
@@ -130,6 +131,7 @@ export default class LuaState extends Thread {
         if (this.isClosed()) {
             throw new Error('Lua state could not be created (probably due to lack of memory)')
         }
+        cmodule.states.set(this.address, this)
 
         this.gc = new LuaGarbageCollector(this, gc)
 
@@ -179,7 +181,7 @@ export default class LuaState extends Thread {
      * checks it against `T`, which only saves the caller a cast.
      */
     public doString<T = any>(script: string, options?: LuaDoOptions): Promise<T> {
-        return this.callByteCode((thread) => thread.loadString(script, options), options)
+        return this.runAnchored((thread) => (thread.loadString(script, options), 0), options)
     }
 
     /**
@@ -187,7 +189,7 @@ export default class LuaState extends Thread {
      * @returns A Promise that resolves to the result returned by the Lua script execution.
      */
     public doFile<T = any>(filename: string, options?: LuaDoOptions): Promise<T> {
-        return this.callByteCode((thread) => thread.loadFile(filename, options), options)
+        return this.runAnchored((thread) => (thread.loadFile(filename, options), 0), options)
     }
 
     /**
@@ -331,6 +333,8 @@ export default class LuaState extends Thread {
         }
 
         super.close()
+        this.idleAsyncThreads.length = 0
+        this.module.states.delete(this.address)
 
         // Do this before removing the gc to force.
         // Here rather than in the threads because you don't
@@ -341,8 +345,6 @@ export default class LuaState extends Thread {
         if (this.allocatorFunctionPointer) {
             this.module.removeFunction(this.allocatorFunctionPointer)
         }
-
-        this.marshaller.close()
     }
 
     private callByteCodeSync(loader: (thread: Thread) => void, options?: LuaRunOptions): any {
@@ -364,22 +366,44 @@ export default class LuaState extends Thread {
         }
     }
 
-    // WARNING: It will not wait for open handles and can potentially cause bugs if JS code tries to reference Lua after executed
-    private async callByteCode(loader: (thread: Thread) => void, options?: LuaRunOptions): Promise<any> {
-        this.assertNotClosed()
-
-        // Anchored so the run doesn't pile threads up on the global stack.
-        const { thread, reference } = this.newAnchoredThread()
+    /**
+     * Runs what `prepare` leaves on an anchored coroutine -- reusing up to a few idle ones so
+     * sequential async runs skip `lua_newthread` and registry churn -- and returns its first result.
+     */
+    public runAnchored(prepare: (thread: Thread) => number, options?: LuaRunOptions, nilAsUndefined = false): Promise<any> {
+        if (this.isClosed()) {
+            return Promise.reject(new Error('the Lua state is closed'))
+        }
+        const entry = this.idleAsyncThreads.pop() ?? this.newAnchoredThread()
+        let argCount: number
         try {
-            loader(thread)
-            return (await thread.run(0, options))[0]
-        } finally {
-            thread.close()
-            // The await above gives anything else a chance to close the state, and lua_close has
-            // already released the registry this would be unreferencing from.
-            if (!this.isClosed()) {
-                this.module.luaL_unref(this.address, LUA_REGISTRYINDEX, reference)
-            }
+            argCount = prepare(entry.thread)
+        } catch (error) {
+            this.releaseAsyncThread(entry, true)
+            return Promise.reject(error)
+        }
+        return entry.thread.run(argCount, options).then(
+            (values) => {
+                this.releaseAsyncThread(entry, false)
+                const first = values[0]
+                return nilAsUndefined ? (first ?? undefined) : first
+            },
+            (error) => {
+                this.releaseAsyncThread(entry, true)
+                throw error
+            },
+        )
+    }
+
+    private releaseAsyncThread(entry: { thread: Thread; reference: number }, failed: boolean): void {
+        if (!failed && !this.isClosed() && this.idleAsyncThreads.length < 4) {
+            entry.thread.setTop(0)
+            this.idleAsyncThreads.push(entry)
+            return
+        }
+        entry.thread.close()
+        if (!this.isClosed()) {
+            this.module.luaL_unref(this.address, LUA_REGISTRYINDEX, entry.reference)
         }
     }
 }

@@ -88,10 +88,14 @@ export type SettleOutcome =
  */
 export interface PendingSuspend {
     run: Thread
+    thread: Thread
     promise: PromiseLike<unknown>
     signal: AbortSignal | undefined
     deadline: number | undefined
-    resume: (outcome: SettleOutcome) => number
+    stackPointer?: number | undefined
+    savedStack?: Uint8Array | undefined
+    status?: 'fulfilled' | 'rejected' | 'interrupted' | undefined
+    value?: unknown
 }
 
 /** Awaits `promise`, but reports an interruption instead if `signal` aborts or `deadline` passes first. */

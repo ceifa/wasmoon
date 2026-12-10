@@ -43,7 +43,7 @@ class PromiseTypeExtension<T = unknown> extends TypeExtension<Promise<T>> {
                 finally: (self: unknown, onFinally: Reaction) => asPromise(self).finally(reaction(onFinally)),
                 // Raw for the thread it is called on, which is where the settled value has to go.
                 await: raw(((functionThread: Thread) => {
-                    const self = asPromise(functionThread.getValue(1))
+                    const self = asPromise(functionThread.module.getReferenceBox(functionThread.address, 1))
                     if (!state.module.stackCanSuspend) {
                         throw new Error(state.module.jspiSupported ? SYNCHRONOUS_AWAIT : UNSUPPORTED_AWAIT)
                     }
@@ -81,30 +81,14 @@ class PromiseTypeExtension<T = unknown> extends TypeExtension<Promise<T>> {
      * sentinel that makes the C trampoline reach that hook and suspend the wasm stack.
      */
     private suspend(thread: Thread, promise: Promise<unknown>): typeof SUSPEND {
+        const module = this.state.module
+        module.ensureAwaitHook()
         // Read from the run being resumed, not this thread, whose JS wrapper is often a fresh object
         // without the run's limits on it.
-        const run = this.state.module.activeRun!
+        const run = module.activeRun!
         const { deadline, signal } = run.runLimits
-        this.state.module.pendingSuspend = {
-            run,
-            promise,
-            signal,
-            deadline,
-            resume: (outcome) => {
-                if (outcome.status === 'interrupted') {
-                    return thread.interruptWith(outcome.error)
-                }
-                return outcome.status === 'fulfilled'
-                    ? thread.pushReturnValues(outcome.value, true)
-                    : this.marshalRejected(thread, outcome.error)
-            },
-        }
+        module.pendingSuspend = { run, thread, promise, signal, deadline }
         return SUSPEND
-    }
-
-    private marshalRejected(thread: Thread, error: unknown): number {
-        thread.pushValue(error || new Error('promise rejected with no error'))
-        return this.state.module.lua_error(thread.address)
     }
 }
 
