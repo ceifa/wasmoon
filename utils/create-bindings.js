@@ -161,7 +161,7 @@ for (const fn of bound) {
     const signature =
         override.signature ?? [fn.returns, ...fn.params.map((param) => param.type)].map((type) => (type === 'char*' ? 's' : 'n')).join('')
     if (integerTwin) {
-        assignments.push(`        this.${fn.name} = this.withIntegerArgument('${fn.name}'${fn.params.length === 2 ? ', true' : ''})`)
+        assignments.push(`        this.${fn.name} = withInteger('${fn.name}'${fn.params.length === 2 ? ', true' : ''})`)
     } else if (signature.includes('s') && !override.raw) {
         assignments.push(`        this.${fn.name} = withStrings('${fn.name}', '${signature}')`)
     } else {
@@ -195,6 +195,7 @@ ${declarations.join('\n')}
         // spell out in full: a minifier shortens a local and has to leave a method name alone.
         const raw = (name: string): Binding => this.exported(name)
         const withStrings = (name: string, signature: string): Binding => this.wrapWithStringArguments(raw(name), signature)
+        const withInteger = (name: string, twoArguments?: boolean): Binding => this.withIntegerArgument(name, twoArguments)
 
 ${assignments.join('\n')}
     }

@@ -171,8 +171,22 @@ describe('Browser environment', () => {
         `)
 
         expect(result).to.be.equal(42)
-        const glues = requested.filter((url) => /\/glue-\w+\.js$/.test(url)).map((url) => url.split('/').pop())
+        const glues = requested.filter((url) => /\/glue-[\w-]+\.js$/.test(url)).map((url) => url.split('/').pop())
         expect(glues).to.be.deep.equal(['glue-none.js'])
+        expectNoExternalRequests()
+    })
+
+    it('default fs: memory downloads only the web memory glue', async function () {
+        this.timeout(30_000)
+        const result = await runInBrowser(`
+            const lua = await LuaRuntime.load()
+            lua.writeFile('hello.lua', 'return "world"')
+            return await lua.createState().doString('return require("hello")')
+        `)
+
+        expect(result).to.be.equal('world')
+        const glues = requested.filter((url) => /\/glue-[\w-]+\.js$/.test(url)).map((url) => url.split('/').pop())
+        expect(glues).to.be.deep.equal(['glue-memory.js'])
         expectNoExternalRequests()
     })
 

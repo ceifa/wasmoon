@@ -51,23 +51,34 @@ describe('Bundling', () => {
         return lua.createState({ inject: true, ...config })
     }
 
-    it('the published host glue is the one the browser field stubs out', async () => {
-        // The name lives in three places that nothing else connects: rolldown's chunkFileNames, the
-        // `browser` field, and the import in module.ts. A rename in one of them would either ship
-        // the node-only glue into browser bundles or break fs: 'host', both of them quietly.
+    it('the published Node-only glues are the ones the browser field stubs out', async () => {
+        // The names live in three places that nothing else connects: rolldown's chunkFileNames, the
+        // `browser` field, and the imports in module.ts. A rename in one of them would either ship
+        // a node-only glue into browser bundles or break Node features, both of them quietly.
         const pkg = JSON.parse(await readFile(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'))
-        const stubbed = Object.keys(pkg.browser).filter((key) => key.includes('glue'))
+        const stubbed = Object.keys(pkg.browser)
+            .filter((key) => key.includes('glue'))
+            .sort()
 
-        expect(stubbed).to.have.lengthOf(1)
-        expect(pkg.browser[stubbed[0]]).to.be.false
-        expect(join(DIST_DIR, stubbed[0].replace('./dist/', ''))).to.satisfy(existsSync)
-        expect(await readFile(join(DIST_DIR, 'index.js'), 'utf8')).to.include(stubbed[0].replace('./dist/', './'))
+        expect(stubbed).to.be.deep.equal(['./dist/glue-host.js', './dist/glue-memory-node.js'])
+        const index = await readFile(join(DIST_DIR, 'index.js'), 'utf8')
+        for (const key of stubbed) {
+            expect(pkg.browser[key]).to.be.false
+            expect(join(DIST_DIR, key.replace('./dist/', ''))).to.satisfy(existsSync)
+            expect(index).to.include(key.replace('./dist/', './'))
+        }
+        // Browser glues must stay free of Node builtins and NODEFS.
+        for (const webGlue of ['glue-memory.js', 'glue-none.js']) {
+            const code = await readFile(join(DIST_DIR, webGlue), 'utf8')
+            expect(code).to.not.include('node:module')
+            expect(code).to.not.include('NODEFS')
+        }
     })
 
     it('every glue is a chunk of its own, so a load only downloads the one it uses', async () => {
         // Emscripten's abort message survives minification, which is how a glue is told apart.
         const glueCode = /Aborted\(/
-        const glues = ['glue-memory.js', 'glue-host.js', 'glue-none.js']
+        const glues = ['glue-memory.js', 'glue-memory-node.js', 'glue-host.js', 'glue-none.js']
         const index = await readFile(join(DIST_DIR, 'index.js'), 'utf8')
 
         expect(index).to.not.match(glueCode)
