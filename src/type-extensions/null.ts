@@ -32,7 +32,7 @@ class NullTypeExtension extends TypeExtension<null> {
     }
 
     public push(thread: Thread): void {
-        thread.module.wasmoon_rawgeti(thread.address, LUA_REGISTRYINDEX, this.nullReference)
+        thread.module.lua_rawgeti(thread.address, LUA_REGISTRYINDEX, this.nullReference)
     }
 }
 

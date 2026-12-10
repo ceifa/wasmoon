@@ -43,7 +43,7 @@ class PromiseTypeExtension<T = unknown> extends TypeExtension<Promise<T>> {
                 finally: (self: unknown, onFinally: Reaction) => asPromise(self).finally(reaction(onFinally)),
                 // Raw for the thread it is called on, which is where the settled value has to go.
                 await: raw(((functionThread: Thread) => {
-                    const self = asPromise(functionThread.module.getReferenceBox(functionThread.address, 1))
+                    const self = asPromise(functionThread.getValue(1))
                     if (!state.module.stackCanSuspend) {
                         throw new Error(state.module.jspiSupported ? SYNCHRONOUS_AWAIT : UNSUPPORTED_AWAIT)
                     }

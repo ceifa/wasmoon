@@ -181,7 +181,10 @@ export default class LuaState extends Thread {
      * checks it against `T`, which only saves the caller a cast.
      */
     public doString<T = any>(script: string, options?: LuaDoOptions): Promise<T> {
-        return this.runAnchored((thread) => (thread.loadString(script, options), 0), options)
+        return this.runAnchored((thread) => {
+            thread.loadString(script, options)
+            return 0
+        }, options)
     }
 
     /**
@@ -189,7 +192,10 @@ export default class LuaState extends Thread {
      * @returns A Promise that resolves to the result returned by the Lua script execution.
      */
     public doFile<T = any>(filename: string, options?: LuaDoOptions): Promise<T> {
-        return this.runAnchored((thread) => (thread.loadFile(filename, options), 0), options)
+        return this.runAnchored((thread) => {
+            thread.loadFile(filename, options)
+            return 0
+        }, options)
     }
 
     /**
