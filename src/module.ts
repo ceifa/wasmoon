@@ -4,6 +4,7 @@
 // else. tsc drops the directive when it is written here, hence the build step.
 import LuaBindings from './bindings.gen'
 import { canSuspend, limitError, type PendingSuspend, settleOrInterrupt, type SettleOutcome, yieldToEventLoop } from './async'
+import type LuaState from './state'
 import type Thread from './thread'
 import { defaultWarnHandler, LUA_REGISTRYINDEX, type LuaAddress, LuaReturn, LuaType, type LuaWarnHandler, PointerSize } from './types'
 // Rolldown plugins resolve these to the version on package.json and the hash of build/glue.wasm
@@ -107,10 +108,13 @@ const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder()
 
 // Above this a dedicated allocation is used, so one huge string cannot permanently retain the
-// scratch buffer.
+// scratch buffer. Starts small and grows on demand up to this cap.
+const INITIAL_STRING_BUFFER_SIZE = 256
 const REUSABLE_STRING_BUFFER_LIMIT = 64 * 1024
 // Worst case UTF-8 expansion for a JS (UTF-16) string.
 const MAX_UTF8_BYTES_PER_CHAR = 3
+// LUA_RIDX_MAINTHREAD from lua.h.
+const LUA_RIDX_MAINTHREAD = 3
 
 // C string arguments are nearly always a fixed name -- a metatable name, '__name', a global or a
 // table key -- so their encoded form is kept instead of being rebuilt on every call. Bounded in
@@ -133,8 +137,8 @@ const enum StringArgument {
 // passed to one of these would overflow it.
 const STACK_STRING_LIMIT = 1024
 
-// Above this, TextEncoder beats copying byte by byte in JS (measured).
-const INLINE_ENCODE_LIMIT = 40
+// Above this, TextEncoder with the cached buffer view beats copying byte by byte in JS (measured).
+const INLINE_ENCODE_LIMIT = 24
 // Above this, TextDecoder beats gathering the bytes in JS (measured). Its cost is nearly flat --
 // mostly the subarray view and the call -- while the inline path grows per byte; the two cross
 // here. Most reads are well under it: table keys, global names, short values.
@@ -148,6 +152,8 @@ const DECODED_STRING_CACHE_SIZE = 32
 // The wasm value types Emscripten's function signature letters map to. `p` is a pointer, which is
 // an i32 in a build without MEMORY64.
 const WASM_SIGNATURE_TYPES: Record<string, number> = { i: 0x7f, p: 0x7f, j: 0x7e, f: 0x7d, d: 0x7c, e: 0x6f }
+// Depends only on the signature, so compiled once and shared across every runtime.
+const trampolineModules = new Map<string, WebAssembly.Module>()
 
 function wasmType(signature: string, letter: string): number {
     const type = WASM_SIGNATURE_TYPES[letter]
@@ -329,6 +335,13 @@ function mountHostDirectory(emscripten: LuaEmscriptenModule, { virtualPath, host
     emscripten.FS.mount(emscripten.NODEFS, { root: hostPath }, virtualPath)
 }
 
+interface PendingResume {
+    suspend: PendingSuspend
+    stackPointer: number
+    savedStack: Uint8Array | undefined
+    outcome: SettleOutcome
+}
+
 /** Everything the wasm module needs before it starts, and nothing that outlives that. */
 interface PreRunConfig {
     env: EnvironmentVariables | undefined
@@ -336,11 +349,6 @@ interface PreRunConfig {
     stdin?: LuaModuleOptions['stdin']
     stdout?: LuaModuleOptions['stdout']
     stderr?: LuaModuleOptions['stderr']
-}
-
-interface ReferenceEntry {
-    value: unknown
-    count: number
 }
 
 /**
@@ -453,17 +461,24 @@ export default class LuaModule extends LuaBindings {
 
     declare public wasmoon_set_await_hook: (hook: number, resumeHook: number) => void
     declare public wasmoon_push_jsfunction: (L: LuaAddress, callHook: number) => void
+    declare public wasmoon_push_cached: (L: LuaAddress, cacheRef: number, index: number, expectedType: LuaType) => number
+    declare public wasmoon_metatable_ptr: (L: LuaAddress, idx: number) => LuaAddress
+
+    /** Live states on this runtime, keyed by main thread address. */
+    public readonly states = new Map<LuaAddress, LuaState>()
+    /** The C function address shared by every closure `wasmoon_push_jsfunction` creates. */
+    public jsFunctionCFunction = 0
 
     /** The mounts that are live, so a later one can be checked against them. */
     private readonly mounts: ResolvedMount[]
 
     private readonly cStringCache = new Map<string, number>()
-    private readonly trampolineModules = new Map<string, WebAssembly.Module>()
-    // A live slot holds a value and its holder count; a released slot holds the negated next free
-    // index. Combining them keeps just one array slot per hole when a high live index prevents
-    // trimming, instead of retaining separate value and count arrays. Records exist only while
-    // live. External indices are one-based so a reference box never carries a null pointer.
-    private readonly references: (ReferenceEntry | number)[] = []
+    private readonly sharedFunctions = new Map<string, number>()
+    // Parallel value and count arrays avoid allocating a wrapper record per reference. Live slots
+    // hold a positive holder count; released slots hold the negated next free index (<= 0).
+    // External indices are one-based so a reference box never carries a null pointer.
+    private readonly refValues: unknown[] = []
+    private readonly refCounts: number[] = []
     private firstFreeReference = 0
     private highestReference = 0
     private readonly referenceIndexes = new WeakMap<WeakKey, number>()
@@ -529,14 +544,15 @@ export default class LuaModule extends LuaBindings {
         return yieldToEventLoop()
     }
     private stringBuffer = 0
+    private stringBufferCapacity = 0
+    private stringBufferView: Uint8Array | undefined
+    private awaitHookInstalled = false
     // Initialized together on the first short ASCII read. Numeric-only runtimes need no cache.
     // Empty slots hold '', which no non-empty read can match, under a hash of 0.
     private decodedStrings: string[] | undefined
     private decodedStringHashes!: Int32Array
     // The hash last missed in each slot, so a string is kept only once it has been read twice.
     private candidateStringHashes!: Int32Array
-    /** Built on first use by {@link referenceGcFunction}, then kept for the module's lifetime. */
-    private referenceGcPointer: number | undefined
 
     public constructor(
         module: LuaEmscriptenModule,
@@ -556,32 +572,31 @@ export default class LuaModule extends LuaBindings {
         this.rawLuaPushString = this.exported('lua_pushstring')
         this.wasmoon_set_await_hook = this.exported('wasmoon_set_await_hook')
         this.wasmoon_push_jsfunction = this.exported('wasmoon_push_jsfunction')
+        this.wasmoon_push_cached = this.exported('wasmoon_push_cached')
+        this.wasmoon_metatable_ptr = this.exported('wasmoon_metatable_ptr')
 
-        this.sizeScratch = module._malloc(PointerSize)
-        this.resultCountScratch = module._malloc(PointerSize)
-        this.gcArgsScratch = module._malloc(2 * PointerSize)
-        // Never read or written, only compared: it exists so that the address is ours alone.
-        this.interruptToken = module._malloc(1)
-        if (!this.sizeScratch || !this.resultCountScratch || !this.gcArgsScratch || !this.interruptToken) {
+        // One scratch block for all out parameters plus the unique interrupt token address.
+        const scratch = module._malloc(5 * PointerSize)
+        if (!scratch) {
             throw new Error('failed to allocate the scratch buffers for C out parameters')
         }
+        this.sizeScratch = scratch
+        this.resultCountScratch = scratch + PointerSize
+        this.gcArgsScratch = scratch + 2 * PointerSize
+        this.interruptToken = scratch + 4 * PointerSize
 
         this.mainStackPointer = this.stackSave()
         this.jspiSupported = canSuspend()
         this.suspendableResume = this.jspiSupported ? WebAssembly.promising(this.lua_resume) : this.lua_resume
-        if (this.jspiSupported) {
-            this.installAwaitHook()
-        }
     }
 
-    /**
-     * Saves the linear-memory stack while awaiting, then restores it in a synchronous C hook.
-     * Restoring inside the async hook leaves a microtask gap before Wasm resumes: another ready
-     * run could overwrite the saved frames in that gap. The await returns a reference to its
-     * restore callback instead, which the C trampoline invokes immediately after resumption.
-     */
-    private installAwaitHook(): void {
-        const resumes = new Map<number, () => number>()
+    /** Installs the JSPI suspend/resume hooks on first `:await()`, so sync runtimes skip them. */
+    public ensureAwaitHook(): void {
+        if (this.awaitHookInstalled) {
+            return
+        }
+        this.awaitHookInstalled = true
+        const resumes = new Map<number, PendingResume>()
         let nextReference = 0
         const awaitHook = this.emscripten.addFunction(
             new WebAssembly.Suspending(async (): Promise<number> => {
@@ -592,7 +607,7 @@ export default class LuaModule extends LuaBindings {
                 }
 
                 const stackPointer = this.stackSave()
-                const savedStack = this.heap.slice(stackPointer, this.mainStackPointer)
+                const savedStack = stackPointer < this.mainStackPointer ? this.heap.slice(stackPointer, this.mainStackPointer) : undefined
                 this.stackRestore(this.mainStackPointer)
 
                 this.activeRun = undefined
@@ -614,30 +629,69 @@ export default class LuaModule extends LuaBindings {
                 }
 
                 const reference = (nextReference = (nextReference + 1) | 0)
-                resumes.set(reference, () => {
-                    // No promise reaction can run between this check and entering Lua again.
-                    if (suspend.run.isClosed()) {
-                        throw new Error('the Lua state is closed')
-                    }
-                    this.heap.set(savedStack, stackPointer)
-                    this.stackRestore(stackPointer)
-                    this.stackCanSuspend = true
-                    this.activeRun = suspend.run
-
-                    // A fairness pause can outlast the deadline even after settlement.
-                    const interrupt = outcome.status === 'interrupted' ? undefined : limitError(suspend.signal, suspend.deadline)
-                    return suspend.resume(interrupt ? { status: 'interrupted', error: interrupt } : outcome)
-                })
+                resumes.set(reference, { suspend, stackPointer, savedStack, outcome })
                 return reference
             }),
             'ii',
         )
         const resumeHook = this.addFunction((reference: number): number => {
-            const resume = resumes.get(reference)!
+            const entry = resumes.get(reference)!
             resumes.delete(reference)
-            return resume()
+            const { suspend, savedStack, stackPointer, outcome } = entry
+            if (suspend.run.isClosed()) {
+                throw new Error('the Lua state is closed')
+            }
+            if (savedStack) {
+                this.heap.set(savedStack, stackPointer)
+            }
+            this.stackRestore(stackPointer)
+            this.stackCanSuspend = true
+            this.activeRun = suspend.run
+
+            // A fairness pause can outlast the deadline even after settlement.
+            const interrupt = outcome.status === 'interrupted' ? undefined : limitError(suspend.signal, suspend.deadline)
+            if (interrupt) {
+                return suspend.thread.interruptWith(interrupt)
+            }
+            if (outcome.status === 'interrupted') {
+                return suspend.thread.interruptWith(outcome.error)
+            }
+            if (outcome.status === 'fulfilled') {
+                return suspend.thread.pushReturnValues(outcome.value, true)
+            }
+            suspend.thread.pushValue(outcome.error || new Error('promise rejected with no error'))
+            return this.lua_error(suspend.thread.address)
         }, 'ii')
         this.wasmoon_set_await_hook(awaitHook, resumeHook)
+    }
+
+    /** Resolves any `lua_State*` to its Thread wrapper, avoiding wasm calls on the hot path. */
+    public threadFor(L: LuaAddress): Thread {
+        const active = this.activeRun
+        if (active?.address === L) {
+            return active
+        }
+        const state = this.states.get(L)
+        if (state !== undefined) {
+            return state
+        }
+        if (this.states.size === 1) {
+            return (active ?? this.states.values().next().value!).stateToThread(L)
+        }
+        this.lua_rawgeti(L, LUA_REGISTRYINDEX, LUA_RIDX_MAINTHREAD)
+        const main = this.lua_tothread(L, -1)
+        this.lua_pop(L, 1)
+        return this.states.get(main)!.stateToThread(L)
+    }
+
+    /** Registers a module-wide callback once, shared by every state and thread on this runtime. */
+    public sharedFunction(key: string, create: () => (...args: any[]) => any, signature: string): number {
+        let pointer = this.sharedFunctions.get(key)
+        if (pointer === undefined) {
+            pointer = this.addFunction(create(), signature)
+            this.sharedFunctions.set(key, pointer)
+        }
+        return pointer
     }
 
     /**
@@ -832,7 +886,16 @@ export default class LuaModule extends LuaBindings {
             // Anything non-ASCII is re-encoded from the start, overwriting what was copied above.
         }
 
-        return textEncoder.encodeInto(value, heap.subarray(pointer, pointer + capacity)).written
+        let view: Uint8Array
+        if (pointer === this.stringBuffer) {
+            if (this.stringBufferView?.buffer !== heap.buffer) {
+                this.stringBufferView = heap.subarray(pointer, pointer + this.stringBufferCapacity)
+            }
+            view = this.stringBufferView
+        } else {
+            view = heap.subarray(pointer, pointer + capacity)
+        }
+        return textEncoder.encodeInto(value, view).written
     }
 
     /**
@@ -871,10 +934,10 @@ export default class LuaModule extends LuaBindings {
      * callback identity, so registering the same callback twice needs releasing twice.
      */
     public addFunction(callback: (...args: any[]) => any, signature: string): number {
-        let trampoline = this.trampolineModules.get(signature)
+        let trampoline = trampolineModules.get(signature)
         if (trampoline === undefined) {
             trampoline = buildTrampolineModule(signature)
-            this.trampolineModules.set(signature, trampoline)
+            trampolineModules.set(signature, trampoline)
         }
 
         const wrapped = new WebAssembly.Instance(trampoline, { e: { f: callback } }).exports.f as (...args: any[]) => any
@@ -890,24 +953,23 @@ export default class LuaModule extends LuaBindings {
     /**
      * The `__gc` handler for a userdata holding a reference index, which is what every reference
      * holding type extension puts on its metatable and the same code for each of them. One per
-     * module rather than one per extension per state: each takes a trampoline of its own from
-     * {@link addFunction}, and those were a fifth of what creating a state cost. Owned by the
-     * module, so it is never removed.
+     * module rather than one per extension per state.
      */
     public referenceGcFunction(): number {
-        this.referenceGcPointer ??= this.addFunction((L: LuaAddress): number => {
-            // Only a userdata pushed by a type extension holds a reference index, and those are
-            // exactly one pointer wide. The check stands in for the metatable name one a handler
-            // built per extension can make: it rules out the io library's stream handles, the one
-            // other userdata Lua code can reach and put one of these metatables on through
-            // debug.setmetatable, which would otherwise be read as an index and unreferenced.
-            const userdata = this.lua_touserdata(L, 1)
-            if (userdata && this.lua_rawlen(L, 1) === BigInt(PointerSize)) {
-                this.unref(this.readPointer(userdata))
-            }
-            return LuaReturn.Ok
-        }, 'ii')
-        return this.referenceGcPointer
+        return this.sharedFunction(
+            'ref_gc',
+            () =>
+                (L: LuaAddress): number => {
+                    // Only a userdata pushed by a type extension holds a reference index, and those are
+                    // exactly one pointer wide.
+                    const userdata = this.lua_touserdata(L, 1)
+                    if (userdata && this.lua_rawlen(L, 1) === BigInt(PointerSize)) {
+                        this.unref(this.readPointer(userdata))
+                    }
+                    return LuaReturn.Ok
+                },
+            'ii',
+        )
     }
 
     private toLString(raw: (L: LuaAddress, idx: number, len: number) => number, L: LuaAddress, idx: number, len: number | null): string {
@@ -963,19 +1025,19 @@ export default class LuaModule extends LuaBindings {
     public ref(data: unknown): number {
         const existing = this.referenceIndexes.get(data as WeakKey)
         if (existing !== undefined) {
-            const entry = this.references[existing - 1] as ReferenceEntry
-            entry.count++
+            this.refCounts[existing - 1]++
             return existing
         }
 
         // The slot is only taken once the WeakMap has accepted the value: it rejects one that cannot
         // be held weakly (a primitive) with a TypeError, which must consume nothing.
-        const index = this.firstFreeReference || this.references.length + 1
+        const index = this.firstFreeReference || this.refValues.length + 1
         this.referenceIndexes.set(data as WeakKey, index)
         if (index === this.firstFreeReference) {
-            this.firstFreeReference = -(this.references[index - 1] as number)
+            this.firstFreeReference = -this.refCounts[index - 1]
         }
-        this.references[index - 1] = { value: data, count: 1 }
+        this.refValues[index - 1] = data
+        this.refCounts[index - 1] = 1
         if (index > this.highestReference) {
             this.highestReference = index
         }
@@ -986,22 +1048,24 @@ export default class LuaModule extends LuaBindings {
     }
 
     public unref(index: number): void {
-        const entry = this.references[index - 1]
-        if (typeof entry !== 'object') {
+        const count = this.refCounts[index - 1]
+        if (!(count > 0)) {
             return
         }
-        if (--entry.count > 0) {
+        if (count > 1) {
+            this.refCounts[index - 1] = count - 1
             return
         }
 
-        this.referenceIndexes.delete(entry.value as WeakKey)
-        this.references[index - 1] = 0 - this.firstFreeReference
+        this.referenceIndexes.delete(this.refValues[index - 1] as WeakKey)
+        this.refValues[index - 1] = undefined
+        this.refCounts[index - 1] = -this.firstFreeReference
         this.firstFreeReference = index
         if (index === this.highestReference) {
-            while (this.highestReference > 0 && typeof this.references[this.highestReference - 1] === 'number') {
+            while (this.highestReference > 0 && this.refCounts[this.highestReference - 1] <= 0) {
                 this.highestReference--
             }
-            if (this.references.length > 256 && this.highestReference < this.references.length / 2) {
+            if (this.refValues.length > 256 && this.highestReference < this.refValues.length / 2) {
                 this.trimReferences()
             }
         }
@@ -1010,19 +1074,19 @@ export default class LuaModule extends LuaBindings {
     private trimReferences(): void {
         // Shrink only by at least half, amortizing the free-list rebuild across released slots.
         // Live indices stay put: Lua userdata and other states can still hold them.
-        this.references.length = this.highestReference
+        this.refValues.length = this.highestReference
+        this.refCounts.length = this.highestReference
         this.firstFreeReference = 0
         for (let index = this.highestReference; index > 0; index--) {
-            if (typeof this.references[index - 1] === 'number') {
-                this.references[index - 1] = 0 - this.firstFreeReference
+            if (this.refCounts[index - 1] <= 0) {
+                this.refCounts[index - 1] = -this.firstFreeReference
                 this.firstFreeReference = index
             }
         }
     }
 
     public getRef(index: number): unknown {
-        const entry = this.references[index - 1]
-        return typeof entry === 'object' ? entry.value : undefined
+        return this.refCounts[index - 1] > 0 ? this.refValues[index - 1] : undefined
     }
 
     /**
@@ -1063,10 +1127,9 @@ export default class LuaModule extends LuaBindings {
     }
 
     public printRefs(log = console.log): void {
-        for (let index = 1; index <= this.references.length; index++) {
-            const entry = this.references[index - 1]
-            if (typeof entry === 'object') {
-                log(index, entry.value)
+        for (let index = 1; index <= this.refValues.length; index++) {
+            if (this.refCounts[index - 1] > 0) {
+                log(index, this.refValues[index - 1])
             }
         }
     }
@@ -1086,11 +1149,18 @@ export default class LuaModule extends LuaBindings {
             return pointer
         }
 
-        if (!this.stringBuffer) {
-            this.stringBuffer = this.emscripten._malloc(REUSABLE_STRING_BUFFER_LIMIT)
-            if (!this.stringBuffer) {
-                throw new Error(`failed to allocate ${REUSABLE_STRING_BUFFER_LIMIT} bytes for the string buffer`)
+        if (size > this.stringBufferCapacity) {
+            let capacity = Math.max(INITIAL_STRING_BUFFER_SIZE, this.stringBufferCapacity)
+            while (capacity < size) {
+                capacity = Math.min(REUSABLE_STRING_BUFFER_LIMIT, capacity * 2)
             }
+            const pointer = this.emscripten._realloc(this.stringBuffer, capacity)
+            if (!pointer) {
+                throw new Error(`failed to allocate ${capacity} bytes for the string buffer`)
+            }
+            this.stringBuffer = pointer
+            this.stringBufferCapacity = capacity
+            this.stringBufferView = undefined
         }
 
         return this.stringBuffer
@@ -1134,110 +1204,68 @@ export default class LuaModule extends LuaBindings {
     }
 
     /**
-     * Wraps a C API export that marshals strings, as described by a {@link STRING_BINDINGS}
-     * signature. Upstream's cwrap would fall back to ccall for these -- which rebuilds its converter
-     * table, argument array and return handler on every call, most of the cost of the small C API
-     * functions, and these are hot: metatable names, globals, table fields. Rest arguments and a
-     * spread call would land on every one of them too, so the arguments are named and both the
-     * argument positions and the arity are unrolled. Which slots hold a C string is fixed when the
-     * binding is wrapped, so it is not worked out per call.
+     * Wraps a C API export that marshals strings, avoiding Emscripten's ccall overhead. Fixed-name
+     * shapes (`nns`, `nnns`) take a fast path with no try/finally or rest-arg allocation on cache
+     * hits; everything else uses the general loop.
      */
     protected wrapWithStringArguments(raw: (...args: any[]) => any, signature: string): (...args: any[]) => any {
         const emscripten = this.emscripten
-        const arity = signature.length - 1
-        if (arity < 2 || arity > 5) {
-            throw new Error(`wrapWithStringArguments only unrolls arities 2 to 5, not ${arity}`)
-        }
-        if (signature[1] !== 'n') {
-            // Every binding takes the lua_State there, so that slot is not unrolled below.
-            throw new Error('wrapWithStringArguments does not marshal the first argument')
-        }
-
         const returnsString = signature[0] === 's'
-        // `s` is a fixed name worth caching; `S` is a chunk of source or another one-off, which
-        // would fill the cache and push the names that dominate these calls out of it.
-        const mode = (letter: string | undefined): StringArgument =>
-            letter === 's' ? StringArgument.Cached : letter === 'S' ? StringArgument.Uncached : StringArgument.None
-        const s1 = mode(signature[2])
-        const s2 = mode(signature[3])
-        const s3 = mode(signature[4])
-        const s4 = mode(signature[5])
+        const modes = Array.from(signature.slice(1), (letter) =>
+            letter === 's' ? StringArgument.Cached : letter === 'S' ? StringArgument.Uncached : StringArgument.None,
+        )
 
-        return (a?: any, b?: any, c?: any, d?: any, e?: any): any => {
-            // Only an argument that misses the cache needs scratch space, and the fixed names that
-            // dominate these calls all hit it, so the stack is only touched when it is used.
+        const general = (...args: any[]): any => {
             let stack = 0
-            // Lazily, so the common path where nothing is long enough to need the heap allocates
-            // nothing of its own.
             let owned: number[] | undefined
             try {
-                let pointer: number
-                if (s1) {
-                    if ((pointer = this.toCString(b, s1)) >= 0) {
-                        b = pointer
-                    } else if (b.length > STACK_STRING_LIMIT) {
-                        b = this.ownCString(b, (owned ??= []))
+                for (let i = 1; i < modes.length; i++) {
+                    const mode = modes[i]
+                    if (!mode) {
+                        continue
+                    }
+                    const value = args[i]
+                    const pointer = this.toCString(value, mode)
+                    if (pointer >= 0) {
+                        args[i] = pointer
+                    } else if (value.length > STACK_STRING_LIMIT) {
+                        const allocated = emscripten.stringToNewUTF8(value)
+                        ;(owned ??= []).push(allocated)
+                        args[i] = allocated
                     } else {
                         stack ||= emscripten.stackSave()
-                        b = emscripten.stringToUTF8OnStack(b)
+                        args[i] = emscripten.stringToUTF8OnStack(value)
                     }
                 }
-                if (s2) {
-                    if ((pointer = this.toCString(c, s2)) >= 0) {
-                        c = pointer
-                    } else if (c.length > STACK_STRING_LIMIT) {
-                        c = this.ownCString(c, (owned ??= []))
-                    } else {
-                        stack ||= emscripten.stackSave()
-                        c = emscripten.stringToUTF8OnStack(c)
-                    }
-                }
-                if (s3) {
-                    if ((pointer = this.toCString(d, s3)) >= 0) {
-                        d = pointer
-                    } else if (d.length > STACK_STRING_LIMIT) {
-                        d = this.ownCString(d, (owned ??= []))
-                    } else {
-                        stack ||= emscripten.stackSave()
-                        d = emscripten.stringToUTF8OnStack(d)
-                    }
-                }
-                if (s4) {
-                    if ((pointer = this.toCString(e, s4)) >= 0) {
-                        e = pointer
-                    } else if (e.length > STACK_STRING_LIMIT) {
-                        e = this.ownCString(e, (owned ??= []))
-                    } else {
-                        stack ||= emscripten.stackSave()
-                        e = emscripten.stringToUTF8OnStack(e)
-                    }
-                }
-
-                const result = arity === 2 ? raw(a, b) : arity === 3 ? raw(a, b, c) : arity === 4 ? raw(a, b, c, d) : raw(a, b, c, d, e)
+                const result = raw(...args)
                 return returnsString ? emscripten.UTF8ToString(result) : result
             } finally {
                 if (stack) {
                     emscripten.stackRestore(stack)
                 }
                 if (owned) {
-                    // Only reached by a binding Lua copies the string in, which is what lets these be
-                    // freed as the call returns.
                     for (const allocated of owned) {
                         emscripten._free(allocated)
                     }
                 }
             }
         }
-    }
 
-    /**
-     * A string too long to put on the wasm stack, on the heap instead and recorded so the call that
-     * marshalled it can free it as it returns.
-     */
-    private ownCString(value: string, owned: number[]): number {
-        const pointer = this.emscripten.stringToNewUTF8(value)
-        owned.push(pointer)
-        return pointer
+        // Fast paths for the two hot fixed-name shapes (getglobal/setglobal/setmetatable and
+        // getfield/setfield/testudata), avoiding try/finally and rest-arg overhead on cache hits.
+        if (signature === 'nns') {
+            return (a: any, b: any): any => {
+                const pointer = this.toCString(b, StringArgument.Cached)
+                return pointer >= 0 ? raw(a, pointer) : general(a, b)
+            }
+        }
+        if (signature === 'nnns') {
+            return (a: any, b: any, c: any): any => {
+                const pointer = this.toCString(c, StringArgument.Cached)
+                return pointer >= 0 ? raw(a, b, pointer) : general(a, b, c)
+            }
+        }
+        return general
     }
 
     /**

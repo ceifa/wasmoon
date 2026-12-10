@@ -1,9 +1,15 @@
 import type LuaState from '../state'
 import type Thread from '../thread'
 import TypeExtension from '../type-extension'
-import { LUA_REGISTRYINDEX, type LuaGetCache, type LuaPushCache, LuaType } from '../types'
+import { type LuaGetCache, type LuaPushCache, LuaType } from '../types'
 
 export type TableType = Record<any, any> | any[]
+
+class PushCache extends Map<unknown, number> {
+    public constructor(public readonly stackIndex: number) {
+        super()
+    }
+}
 
 class TableTypeExtension extends TypeExtension<TableType> {
     public constructor(state: LuaState) {
@@ -17,12 +23,13 @@ class TableTypeExtension extends TypeExtension<TableType> {
 
         let table = seenMap.get(pointer) as TableType | undefined
         if (!table) {
-            table = thread.module.emscripten._wasmoon_isarray(thread.address, index) ? [] : {}
+            const arrayLength = thread.module.emscripten._wasmoon_isarray(thread.address, index)
+            table = arrayLength ? new Array(arrayLength) : {}
 
             // Registered before the values are read, so a table that contains itself resolves to
             // this same object rather than to a second copy of it.
             seenMap.set(pointer, table)
-            this.readTableValues(thread, index, seenMap, table)
+            this.readTableValues(thread, index, seenMap, table, arrayLength > 0)
         }
 
         return table
@@ -34,65 +41,77 @@ class TableTypeExtension extends TypeExtension<TableType> {
      * the state would otherwise do with them.
      */
     public push(thread: Thread, target: object, cache?: LuaPushCache): void {
-        // This is a map of JS objects to luaL references.
-        const seenMap: LuaPushCache = cache ?? new Map()
-        const existingReference = seenMap.get(target)
-        if (existingReference !== undefined) {
-            thread.module.lua_rawgeti(thread.address, LUA_REGISTRYINDEX, existingReference)
-            return
+        const { module, address: L } = thread
+        const ownsCache = !(cache instanceof PushCache)
+        let seenMap: PushCache
+        if (ownsCache) {
+            // One temporary table on the stack holds pushed copies for cycle/sharing resolution,
+            // avoiding per-table luaL_ref/luaL_unref churn and permanent registry growth.
+            seenMap = new PushCache(thread.getTop() + 1)
+            module.lua_createtable(L, 0, 0)
+        } else {
+            seenMap = cache
+            const existingSlot = seenMap.get(target)
+            if (existingSlot !== undefined) {
+                module.lua_rawgeti(L, seenMap.stackIndex, existingSlot)
+                return
+            }
         }
 
+        let ok = false
         try {
             const tableIndex = thread.getTop() + 1
-
-            // A for..in loop would also copy inherited members.
             const keys = Array.isArray(target) ? undefined : Object.keys(target)
-            thread.module.lua_createtable(thread.address, keys ? 0 : (target as any[]).length, keys?.length ?? 0)
-            thread.module.lua_pushvalue(thread.address, tableIndex)
-            seenMap.set(target, thread.module.luaL_ref(thread.address, LUA_REGISTRYINDEX))
+            module.lua_createtable(L, keys ? 0 : (target as any[]).length, keys?.length ?? 0)
+            const slot = seenMap.size + 1
+            seenMap.set(target, slot)
+            module.lua_pushvalue(L, tableIndex)
+            module.lua_rawseti(L, seenMap.stackIndex, slot)
 
             if (!keys) {
-                const array = target as any[]
-                for (let i = 0; i < array.length; i++) {
-                    thread.pushValue(array[i], seenMap)
-                    // Raw, so the table being built cannot be observed through metamethods.
-                    thread.module.lua_rawseti(thread.address, tableIndex, i + 1)
+                for (let i = 0; i < (target as any[]).length; i++) {
+                    thread.pushValue((target as any[])[i], seenMap)
+                    module.lua_rawseti(L, tableIndex, i + 1)
                 }
             } else {
                 for (const key of keys) {
-                    thread.module.lua_pushstring(thread.address, key)
-                    thread.pushValue((target as Record<string, any>)[key], seenMap)
-
-                    thread.module.lua_rawset(thread.address, tableIndex)
+                    const value = (target as Record<string, any>)[key]
+                    if (key.includes('\0')) {
+                        module.lua_pushstring(L, key)
+                        thread.pushValue(value, seenMap)
+                        module.lua_rawset(L, tableIndex)
+                    } else {
+                        thread.pushValue(value, seenMap)
+                        module.lua_setfield(L, tableIndex, key)
+                    }
                 }
             }
+            ok = true
         } finally {
-            // Only the outermost push owns the anchors it created for the values below it.
-            if (cache === undefined) {
-                for (const reference of seenMap.values()) {
-                    thread.module.luaL_unref(thread.address, LUA_REGISTRYINDEX, reference)
+            if (ownsCache) {
+                if (ok) {
+                    module.lua_remove(L, seenMap.stackIndex)
+                } else {
+                    thread.setTop(seenMap.stackIndex - 1)
                 }
             }
         }
     }
 
-    private readTableValues(thread: Thread, index: number, seenMap: LuaGetCache, table: TableType): void {
-        const isArray = Array.isArray(table)
-        // lua_next leaves each key and value in the same two slots, so the indexes are resolved
-        // once here rather than by a lua_absindex per entry.
+    private readTableValues(thread: Thread, index: number, seenMap: LuaGetCache, table: TableType, isArray: boolean): void {
+        const { module, address: L } = thread
         const keyIndex = thread.getTop() + 1
         const valueIndex = keyIndex + 1
 
-        thread.module.lua_pushnil(thread.address)
-        while (thread.module.lua_next(thread.address, index)) {
+        module.lua_pushnil(L)
+        let i = 0
+        while (module.lua_next(L, index)) {
             if (isArray) {
-                // An array takes its order from the walk, so its keys are never converted.
-                table.push(thread.getValue(valueIndex, undefined, seenMap))
+                ;(table as any[])[i++] = thread.getValue(valueIndex, undefined, seenMap)
             } else {
-                table[this.readKey(thread, keyIndex)] = thread.getValue(valueIndex, undefined, seenMap)
+                ;(table as Record<string, any>)[this.readKey(thread, keyIndex)] = thread.getValue(valueIndex, undefined, seenMap)
             }
-
-            thread.pop()
+            module.lua_pop(L, 1)
         }
     }
 

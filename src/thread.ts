@@ -72,8 +72,6 @@ export default class Thread {
     private closed = false
     private running = false
     private rejectRun: (() => void) | undefined
-    private removeCloseListener: (() => void) | undefined
-    private hookFunctionPointer: number | undefined
     private hookCount = INSTRUCTION_HOOK_COUNT
     /** The limits of the run this thread is on. Installed when it starts, removed when it ends. */
     private active: ActiveLimits = NO_LIMITS
@@ -92,7 +90,7 @@ export default class Thread {
      * run again under a limit.
      */
     public hookLost = false
-    private closeListeners: (() => void)[] | undefined
+    private closeListeners: Set<() => void> | undefined
 
     /** The limits of the run this thread is driving, as an `:await()` reads them when it parks. */
     public get runLimits(): Readonly<ActiveLimits> {
@@ -173,9 +171,6 @@ export default class Thread {
         this.assertNotClosed()
         this.pendingInterrupt = undefined
         const module = this.module
-        // The shared slot is safe for the same reason the one behind it is: C writes the count as it
-        // returns and it is read straight after, with nothing interleaved. A nested resume has
-        // finished with the slot by the time this one's lua_resume writes to it.
         const dataPointer = module.resultCountScratch
         module.writePointer(dataPointer, 0)
         const previousRun = module.activeRun
@@ -219,76 +214,43 @@ export default class Thread {
      * `:await()` can suspend. Under the state's limits, with `options` over them.
      */
     public async run(argCount = 0, options?: LuaRunOptions): Promise<MultiReturn> {
-        this.startRun()
-        let restore = NO_RESTORE
-        try {
-            restore = this.enterRun(options, false)
-            return await this.watchRun(this.drive(argCount, options))
-        } finally {
-            this.finishRun()
-            restore()
-        }
-    }
-
-    private startRun(): void {
         this.assertNotClosed()
         if (this.running) {
             throw new Error('the Lua thread is already running')
         }
         this.running = true
+        let restore = NO_RESTORE
+        try {
+            restore = this.enterRun(options, false)
+            return await this.watchRun(this.drive(argCount, options))
+        } finally {
+            this.rejectRun = undefined
+            this.running = false
+            restore()
+        }
     }
 
     /** One close listener and promise per asynchronous entry, rather than one race per resume. */
     private watchRun(pending: Promise<MultiReturn>): Promise<MultiReturn> {
         return new Promise((resolve, reject) => {
-            this.rejectRun = () => reject(new Error('the Lua state is closed'))
-            this.removeCloseListener = this.rootThread.onClose(this.rejectRun)
-            pending.then(resolve, reject)
+            const onClose = (): void => reject(new Error('the Lua state is closed'))
+            this.rejectRun = onClose
+            const listeners = (this.rootThread.closeListeners ??= new Set())
+            listeners.add(onClose)
+            pending.then(
+                (values) => {
+                    listeners.delete(onClose)
+                    resolve(values)
+                },
+                (error) => {
+                    listeners.delete(onClose)
+                    reject(error)
+                },
+            )
             if (this.isClosed()) {
-                this.rejectRun()
+                onClose()
             }
         })
-    }
-
-    private finishRun(): void {
-        this.removeCloseListener?.()
-        this.removeCloseListener = undefined
-        this.rejectRun = undefined
-        this.running = false
-    }
-
-    private dropResults(resumeResult: LuaResumeResult): void {
-        if (resumeResult.resultCount > 0) {
-            this.pop(resumeResult.resultCount)
-        }
-    }
-
-    /**
-     * Handles a host yield -- a top level `coroutine.yield`, which is never an await -- and returns
-     * how many values the resume passes back. With a handler those are whatever `onYield` answers
-     * with; without one the yield is a request for the event loop to take a turn.
-     */
-    private async handleHostYield(resumeResult: LuaResumeResult, options?: LuaRunOptions): Promise<number> {
-        if (!options?.onYield) {
-            this.dropResults(resumeResult)
-            await yieldToEventLoop()
-            return 0
-        }
-        const values = this.getStackValues(this.getTop() - resumeResult.resultCount)
-        this.dropResults(resumeResult)
-        const outcome = await settleOrInterrupt(options.onYield(values), this.active.signal, this.active.deadline)
-        this.assertNotClosed()
-        this.assertLimits()
-        if (outcome.status !== 'fulfilled') {
-            throw outcome.error
-        }
-        const resultCount = this.pushReturnValues(outcome.value)
-        // A handler that answers at once would otherwise never let a timer fire.
-        const pause = this.module.scheduleAsync()
-        if (pause) {
-            await pause
-        }
-        return resultCount
     }
 
     /**
@@ -305,73 +267,90 @@ export default class Thread {
             throw new Error('failed to allocate the result count slot of an async run')
         }
         try {
-            let resumeResult = await this.resumeSuspendable(argCount, nresPointer)
-            while (resumeResult.result === LuaReturn.Yield) {
-                // The hook only fires while Lua runs, so a deadline that passed or a signal that
-                // aborted while the coroutine was getting here is noticed now.
-                const limit = this.limitReached()
-                if (limit) {
-                    this.dropResults(resumeResult)
-                    throw limit
-                }
-                const nextArgCount = await this.handleHostYield(resumeResult, options)
-                // The wait itself can outlast the deadline, and resuming would hand Lua another full
-                // slice before the hook noticed.
-                this.assertLimits()
-                resumeResult = await this.resumeSuspendable(nextArgCount, nresPointer)
-            }
-            this.assertOk(resumeResult.result)
-            // A parked run interrupted by its deadline or signal raises the interrupt into Lua, where
-            // a pcall can catch it and let the script reach its end. The run still reports it.
-            const interrupt = this.pendingInterrupt
-            if (interrupt) {
+            let nextArgs = argCount
+            for (;;) {
+                this.assertNotClosed()
                 this.pendingInterrupt = undefined
-                throw interrupt
+                const previousCanSuspend = module.stackCanSuspend
+                const previousRun = module.activeRun
+                module.stackCanSuspend = module.jspiSupported
+                module.activeRun = this
+                const entryStackPointer = module.stackSave()
+                module.writePointer(nresPointer, 0)
+                let pending: Promise<LuaReturn> | LuaReturn
+                try {
+                    pending = module.suspendableResume(this.address, null, nextArgs, nresPointer)
+                } finally {
+                    // Restore the caller immediately, not when this suspended run eventually settles:
+                    // a call made while it is parked then reuses the C stack rather than growing past it.
+                    module.activeRun = previousRun
+                    module.stackCanSuspend = previousCanSuspend
+                    module.stackRestore(entryStackPointer)
+                }
+
+                let result: LuaReturn
+                try {
+                    result = await pending
+                } finally {
+                    if (module.activeRun === this) {
+                        module.activeRun = undefined
+                        module.stackCanSuspend = false
+                    }
+                    module.stackRestore(module.mainStackPointer)
+                }
+                this.assertNotClosed()
+                if (result <= LuaReturn.Yield) {
+                    this.hookLost = false
+                }
+                if (result !== LuaReturn.Yield) {
+                    this.assertOk(result)
+                    const interrupt = this.pendingInterrupt
+                    if (interrupt) {
+                        this.pendingInterrupt = undefined
+                        throw interrupt
+                    }
+                    return this.getStackValues()
+                }
+                nextArgs = await this.handleHostYield(module.readPointer(nresPointer), options)
             }
-            return this.getStackValues()
         } finally {
             module.emscripten._free(nresPointer)
         }
     }
 
-    /** One `lua_resume` that an `:await()` can suspend, up to a host yield, a return or an error. */
-    private async resumeSuspendable(argCount: number, nresPointer: number): Promise<LuaResumeResult> {
+    /**
+     * Handles a host yield -- a top level `coroutine.yield`, which is never an await -- and returns
+     * how many values the resume passes back. With a handler those are whatever `onYield` answers
+     * with; without one the yield is a request for the event loop to take a turn.
+     */
+    private async handleHostYield(resultCount: number, options?: LuaRunOptions): Promise<number> {
+        const limit = this.limitReached()
+        const values = !limit && options?.onYield ? this.getStackValues(this.getTop() - resultCount) : undefined
+        if (resultCount > 0) {
+            this.pop(resultCount)
+        }
+        if (limit) {
+            throw limit
+        }
+        if (!options?.onYield) {
+            await yieldToEventLoop()
+            this.assertLimits()
+            return 0
+        }
+        const outcome = await settleOrInterrupt(options.onYield(values!), this.active.signal, this.active.deadline)
         this.assertNotClosed()
-        this.pendingInterrupt = undefined
-        const module = this.module
-        const previousCanSuspend = module.stackCanSuspend
-        const previousRun = module.activeRun
-        module.stackCanSuspend = module.jspiSupported
-        module.activeRun = this
-        const entryStackPointer = module.stackSave()
-        module.writePointer(nresPointer, 0)
-        let pending: Promise<LuaReturn> | LuaReturn
-        try {
-            pending = module.suspendableResume(this.address, null, argCount, nresPointer)
-        } finally {
-            // Restore the caller immediately, not when this suspended run eventually settles: a call
-            // made while it is parked then reuses the C stack rather than growing past it.
-            module.activeRun = previousRun
-            module.stackCanSuspend = previousCanSuspend
-            module.stackRestore(entryStackPointer)
+        this.assertLimits()
+        if (outcome.status !== 'fulfilled') {
+            throw outcome.error
         }
-        try {
-            const result = await pending
-            this.assertNotClosed()
-            if (result <= LuaReturn.Yield) {
-                this.hookLost = false
-            }
-            return { result, resultCount: module.readPointer(nresPointer) }
-        } finally {
-            if (module.activeRun === this) {
-                module.activeRun = undefined
-                module.stackCanSuspend = false
-            }
-            // Everything past the await runs from an empty JS stack, where no C frame is live. Not
-            // the entry pointer again: the caller it belonged to is long gone, and putting it back
-            // would leave everything above it unusable for good.
-            module.stackRestore(module.mainStackPointer)
+        const nextArgCount = this.pushReturnValues(outcome.value)
+        // A handler that answers at once would otherwise never let a timer fire.
+        const pause = this.module.scheduleAsync()
+        if (pause) {
+            await pause
         }
+        this.assertLimits()
+        return nextArgCount
     }
 
     /**
@@ -573,9 +552,12 @@ export default class Thread {
                 return null
             case LuaType.Number: {
                 const value = this.module.lua_tonumberx(this.address, index, null)
-                // Only outside the safe range can the integer subtype change the result, and
-                // checking that first keeps the common case to a single wasm call.
-                if (Number.isSafeInteger(value) || !this.module.lua_isinteger(this.address, index)) {
+                // Only an integer outside the safe range can differ from its double value, so both
+                // safe integers and ordinary floats stay on a single wasm call.
+                if (
+                    (value >= -Number.MAX_SAFE_INTEGER && value <= Number.MAX_SAFE_INTEGER) ||
+                    !this.module.lua_isinteger(this.address, index)
+                ) {
                     return value
                 }
                 return this.module.lua_tointegerx(this.address, index, null)
@@ -597,10 +579,6 @@ export default class Thread {
         }
 
         this.closed = true
-        if (this.hookFunctionPointer) {
-            this.module.removeFunction(this.hookFunctionPointer)
-            this.hookFunctionPointer = undefined
-        }
         this.rejectRun?.()
 
         if (this === this.rootThread) {
@@ -617,12 +595,9 @@ export default class Thread {
     /** Notified once when this state closes, so an owner can drop its reference. Returns a function that removes the listener. */
     public onClose(listener: () => void): () => void {
         const root = this.rootThread
-        ;(root.closeListeners ??= []).push(listener)
+        ;(root.closeListeners ??= new Set()).add(listener)
         return () => {
-            const index = root.closeListeners?.indexOf(listener) ?? -1
-            if (index >= 0) {
-                root.closeListeners!.splice(index, 1)
-            }
+            root.closeListeners?.delete(listener)
         }
     }
 
@@ -876,22 +851,26 @@ export default class Thread {
         this.hookCount =
             maxInstructions !== undefined ? Math.max(1, Math.min(INSTRUCTION_HOOK_COUNT, maxInstructions)) : INSTRUCTION_HOOK_COUNT
 
-        if (!this.hookFunctionPointer) {
-            this.hookFunctionPointer = this.module.addFunction((hookL: LuaAddress): void => {
-                // Reads the active limits rather than closing over them, so a hook allocated for
-                // an earlier run still honours the current one.
-                const run = this.module.activeRun ?? this
-                const error = run.checkHookLimits(hookL)
-                if (error) {
-                    if (hookL === run.address) {
-                        run.hookLost = true
-                    }
-                    run.interruptWith(error, hookL)
-                }
-            }, 'vii')
-        }
+        this.module.lua_sethook(this.address, this.limitHookPointer(), LuaEventMasks.Count, this.hookCount)
+    }
 
-        this.module.lua_sethook(this.address, this.hookFunctionPointer, LuaEventMasks.Count, this.hookCount)
+    private limitHookPointer(): number {
+        const module = this.module
+        return module.sharedFunction(
+            'limit_hook',
+            () =>
+                (hookL: LuaAddress): void => {
+                    const run = module.activeRun ?? module.threadFor(hookL)
+                    const error = run.checkHookLimits(hookL)
+                    if (error) {
+                        if (hookL === run.address) {
+                            run.hookLost = true
+                        }
+                        run.interruptWith(error, hookL)
+                    }
+                },
+            'vii',
+        )
     }
 
     private checkHookLimits(hookL: LuaAddress): LuaInterruptError | undefined {
@@ -904,7 +883,7 @@ export default class Thread {
             }
             if (remaining < this.hookCount) {
                 this.hookCount = remaining
-                this.module.lua_sethook(hookL, this.hookFunctionPointer ?? null, LuaEventMasks.Count, remaining)
+                this.module.lua_sethook(hookL, this.limitHookPointer(), LuaEventMasks.Count, remaining)
             }
         }
         return this.limitReached()
