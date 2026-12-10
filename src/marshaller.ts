@@ -47,7 +47,6 @@ export default class Marshaller {
     public readonly owners = new Map<LuaAddress, LuaTypeExtension<unknown>>()
     /** Every extension's name, taken from the moment it is created. */
     public readonly names = new Set<string>()
-    private readonly extensions: LuaTypeExtension<unknown>[] = []
 
     private readonly types: DefinedTypeExtension[] = []
     /** The defined types that also read Lua tables whose own metatable carries their `__name`. */
@@ -139,17 +138,17 @@ export default class Marshaller {
 
         if (type === LuaType.Table || type === LuaType.Userdata) {
             const { module, address: L } = thread
-            if (module.lua_getmetatable(L, index)) {
-                let owner: LuaTypeExtension<unknown> | undefined = this.owners.get(module.lua_topointer(L, -1))
+            const metatablePtr = module.wasmoon_metatable_ptr(L, index)
+            if (metatablePtr) {
+                let owner: LuaTypeExtension<unknown> | undefined = this.owners.get(metatablePtr)
                 // Only a table, whose content is all the type gets to see: a reference box is
                 // recognised by its metatable's address and by nothing a script can write.
-                if (owner === undefined && type === LuaType.Table && this.typesByName.size !== 0) {
+                if (owner === undefined && type === LuaType.Table && this.typesByName.size !== 0 && module.lua_getmetatable(L, index)) {
                     if (module.lua_getfield(L, -1, '__name') === LuaType.String) {
                         owner = this.typesByName.get(module.lua_tolstring(L, -1, null))
                     }
-                    module.lua_pop(L, 1)
+                    module.lua_pop(L, 2)
                 }
-                module.lua_pop(L, 1)
                 if (owner !== undefined) {
                     return owner.getValue(thread, index, cache)
                 }
@@ -168,21 +167,6 @@ export default class Marshaller {
             `the Lua type '${typeName}'${withMetatable} has no JS representation; define a type to handle it, ` +
                 `or read the address with getPointer`,
         )
-    }
-
-    /**
-     * Releases what the extensions own outside Lua. See `LuaTypeExtension.close` for when this may
-     * run and what it may touch.
-     */
-    public close(): void {
-        for (const extension of this.extensions) {
-            extension.close()
-        }
-    }
-
-    /** Called by every extension as it is created, so that {@link close} reaches it. */
-    public track(extension: LuaTypeExtension<unknown>): void {
-        this.extensions.push(extension)
     }
 
     private pushMarshalled(thread: Thread, wrapped: LuaMarshalled, cache: LuaPushCache | undefined): void {

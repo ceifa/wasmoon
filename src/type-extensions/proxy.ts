@@ -31,7 +31,6 @@ const toJsKey = (target: unknown, key: unknown): string | number => {
 class ProxyTypeExtension extends TypeExtension<any> {
     private readonly boundMethods = new WeakMap<object, WeakMap<AnyFunction, BoundMethod>>()
     private readonly constructors = new WeakMap<AnyFunction, AnyFunction>()
-    private readonly functionMetamethods: number[] = []
 
     public constructor(state: LuaState) {
         super(state, 'js_proxy')
@@ -70,12 +69,6 @@ class ProxyTypeExtension extends TypeExtension<any> {
         this.pushReference(thread, target)
     }
 
-    public override close(): void {
-        for (const pointer of this.functionMetamethods) {
-            this.state.module.removeFunction(pointer)
-        }
-    }
-
     /**
      * Lua has a single metatable for every function, and indexing one goes to it. Filled here, by
      * the first proxy, so that a method read off a proxy stays a plain function -- called as fast
@@ -87,7 +80,9 @@ class ProxyTypeExtension extends TypeExtension<any> {
         const { module, address: L } = this.state
 
         // A function to set the metatable through, the __index itself.
-        const index = this.functionMetamethod((target, thread) => thread.pushReturnValues(this.index(target, thread.getValue(2))))
+        const index = this.functionMetamethod('proxy_fn_index', (target, thread) =>
+            thread.pushReturnValues(thread.marshaller.proxies.index(target, thread.getValue(2))),
+        )
         module.lua_pushnil(L)
         module.wasmoon_push_jsfunction(L, index)
         const created = !module.lua_getmetatable(L, -1)
@@ -103,7 +98,7 @@ class ProxyTypeExtension extends TypeExtension<any> {
         }
         module.lua_pop(L, 1)
         if (module.lua_getfield(L, -1, '__newindex') === LuaType.Nil) {
-            const newindex = this.functionMetamethod((target, thread) => {
+            const newindex = this.functionMetamethod('proxy_fn_newindex', (target, thread) => {
                 target[toJsKey(target, thread.getValue(2))] = thread.getValue(3)
                 return 0
             })
@@ -117,36 +112,37 @@ class ProxyTypeExtension extends TypeExtension<any> {
     }
 
     /**
-     * A C function for the function metatable, through the trampoline every JS function takes so a
-     * call can suspend, which calls `body` with the method being indexed. Not a JS function
-     * pushed like any other, which would be handed the method already read back as its function.
+     * A module-shared C function for the function metatable, through the trampoline every JS
+     * function takes so a call can suspend, which calls `body` with the method being indexed.
      */
-    private functionMetamethod(body: (target: any, thread: Thread) => number): number {
-        const { module, marshaller } = this.state
-        const pointer = module.addFunction((L: LuaAddress) => {
-            const method = marshaller.functions.methodAt(L, 1)
-            if (method === undefined) {
-                module.luaL_where(L, 1)
-                module.lua_pushstring(L, 'attempt to index a function value')
-                module.lua_concat(L, 2)
-                return module.lua_error(L)
-            }
-            const thread = this.state.stateToThread(L)
-            try {
-                return body(method.target, thread)
-            } catch (err) {
-                if (isEmscriptenUnwind(err)) {
-                    throw err
+    private functionMetamethod(key: string, body: (target: any, thread: Thread) => number): number {
+        const { module } = this.state
+        return module.sharedFunction(
+            key,
+            () => (L: LuaAddress) => {
+                const thread = module.threadFor(L)
+                const method = thread.marshaller.functions.methodAt(L, 1)
+                if (method === undefined) {
+                    module.luaL_where(L, 1)
+                    module.lua_pushstring(L, 'attempt to index a function value')
+                    module.lua_concat(L, 2)
+                    return module.lua_error(L)
                 }
-                thread.pushValue(err)
-            }
-            return module.lua_error(L)
-        }, 'ii')
-        this.functionMetamethods.push(pointer)
-        return pointer
+                try {
+                    return body(method.target, thread)
+                } catch (err) {
+                    if (isEmscriptenUnwind(err)) {
+                        throw err
+                    }
+                    thread.pushValue(err)
+                }
+                return module.lua_error(L)
+            },
+            'ii',
+        )
     }
 
-    private index(self: any, key: unknown): unknown {
+    public index(self: any, key: unknown): unknown {
         const jsKey = toJsKey(self, key)
         const value = self[jsKey]
         if (typeof value === 'function') {
