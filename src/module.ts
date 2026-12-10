@@ -3,19 +3,10 @@
 // `/// <reference types="emscripten" />` at the top of the emitted declarations to cover everyone
 // else. tsc drops the directive when it is written here, hence the build step.
 import LuaBindings from './bindings.gen'
-import { canSuspend, limitError, type PendingSuspend, settleOrInterrupt, yieldToEventLoop } from './async'
+import { canSuspend, limitError, type PendingSuspend, settleOrInterrupt, type SettleOutcome, yieldToEventLoop } from './async'
 import type LuaState from './state'
 import type Thread from './thread'
-import {
-    defaultWarnHandler,
-    LUA_REGISTRYINDEX,
-    type LuaAddress,
-    type LuaInterruptError,
-    LuaReturn,
-    LuaType,
-    type LuaWarnHandler,
-    PointerSize,
-} from './types'
+import { defaultWarnHandler, LUA_REGISTRYINDEX, type LuaAddress, LuaReturn, LuaType, type LuaWarnHandler, PointerSize } from './types'
 // Rolldown plugins resolve these to the version on package.json and the hash of build/glue.wasm
 import version from 'package-version'
 import wasmIntegrity from 'wasm-integrity'
@@ -344,6 +335,13 @@ function mountHostDirectory(emscripten: LuaEmscriptenModule, { virtualPath, host
     emscripten.FS.mount(emscripten.NODEFS, { root: hostPath }, virtualPath)
 }
 
+interface PendingResume {
+    suspend: PendingSuspend
+    stackPointer: number
+    savedStack: Uint8Array | undefined
+    outcome: SettleOutcome
+}
+
 /** Everything the wasm module needs before it starts, and nothing that outlives that. */
 interface PreRunConfig {
     env: EnvironmentVariables | undefined
@@ -463,9 +461,6 @@ export default class LuaModule extends LuaBindings {
 
     declare public wasmoon_set_await_hook: (hook: number, resumeHook: number) => void
     declare public wasmoon_push_jsfunction: (L: LuaAddress, callHook: number) => void
-    declare public wasmoon_pushinteger: (L: LuaAddress, n: number) => void
-    declare public wasmoon_rawgeti: (L: LuaAddress, idx: number, n: number) => LuaType
-    declare public wasmoon_rawseti: (L: LuaAddress, idx: number, n: number) => void
     declare public wasmoon_push_cached: (L: LuaAddress, cacheRef: number, index: number, expectedType: LuaType) => number
     declare public wasmoon_metatable_ptr: (L: LuaAddress, idx: number) => LuaAddress
 
@@ -577,9 +572,6 @@ export default class LuaModule extends LuaBindings {
         this.rawLuaPushString = this.exported('lua_pushstring')
         this.wasmoon_set_await_hook = this.exported('wasmoon_set_await_hook')
         this.wasmoon_push_jsfunction = this.exported('wasmoon_push_jsfunction')
-        this.wasmoon_pushinteger = this.exported('wasmoon_pushinteger')
-        this.wasmoon_rawgeti = this.exported('wasmoon_rawgeti')
-        this.wasmoon_rawseti = this.exported('wasmoon_rawseti')
         this.wasmoon_push_cached = this.exported('wasmoon_push_cached')
         this.wasmoon_metatable_ptr = this.exported('wasmoon_metatable_ptr')
 
@@ -604,8 +596,7 @@ export default class LuaModule extends LuaBindings {
             return
         }
         this.awaitHookInstalled = true
-        const resumes = new Map<number, PendingSuspend>()
-        let freeStack: Uint8Array | undefined
+        const resumes = new Map<number, PendingResume>()
         let nextReference = 0
         const awaitHook = this.emscripten.addFunction(
             new WebAssembly.Suspending(async (): Promise<number> => {
@@ -616,69 +607,59 @@ export default class LuaModule extends LuaBindings {
                 }
 
                 const stackPointer = this.stackSave()
-                const stackSize = this.mainStackPointer - stackPointer
-                let savedStack: Uint8Array | undefined
-                if (stackSize > 0) {
-                    savedStack = freeStack?.length === stackSize ? freeStack : new Uint8Array(stackSize)
-                    freeStack = undefined
-                    savedStack.set(this.heap.subarray(stackPointer, this.mainStackPointer))
-                }
+                const savedStack = stackPointer < this.mainStackPointer ? this.heap.slice(stackPointer, this.mainStackPointer) : undefined
                 this.stackRestore(this.mainStackPointer)
 
                 this.activeRun = undefined
                 this.stackCanSuspend = false
                 const pause = this.scheduleAsync()
                 // Observe rejection before taking the fairness pause.
+                let outcome: SettleOutcome
                 if (suspend.signal === undefined && suspend.deadline === undefined) {
                     try {
-                        suspend.value = await suspend.promise
-                        suspend.status = 'fulfilled'
+                        outcome = { status: 'fulfilled', value: await suspend.promise }
                     } catch (error) {
-                        suspend.value = error
-                        suspend.status = 'rejected'
+                        outcome = { status: 'rejected', error }
                     }
                 } else {
-                    const outcome = await settleOrInterrupt(suspend.promise, suspend.signal, suspend.deadline)
-                    suspend.status = outcome.status
-                    suspend.value = outcome.status === 'fulfilled' ? outcome.value : outcome.error
+                    outcome = await settleOrInterrupt(suspend.promise, suspend.signal, suspend.deadline)
                 }
                 if (pause) {
                     await pause
                 }
 
-                suspend.stackPointer = stackPointer
-                suspend.savedStack = savedStack
                 const reference = (nextReference = (nextReference + 1) | 0)
-                resumes.set(reference, suspend)
+                resumes.set(reference, { suspend, stackPointer, savedStack, outcome })
                 return reference
             }),
             'ii',
         )
         const resumeHook = this.addFunction((reference: number): number => {
-            const suspend = resumes.get(reference)!
+            const entry = resumes.get(reference)!
             resumes.delete(reference)
+            const { suspend, savedStack, stackPointer, outcome } = entry
             if (suspend.run.isClosed()) {
                 throw new Error('the Lua state is closed')
             }
-            const { savedStack, stackPointer } = suspend
             if (savedStack) {
-                this.heap.set(savedStack, stackPointer!)
-                if (savedStack.length <= 4096) {
-                    freeStack = savedStack
-                }
+                this.heap.set(savedStack, stackPointer)
             }
-            this.stackRestore(stackPointer!)
+            this.stackRestore(stackPointer)
             this.stackCanSuspend = true
             this.activeRun = suspend.run
 
-            const interrupt = suspend.status === 'interrupted' ? undefined : limitError(suspend.signal, suspend.deadline)
-            if (interrupt || suspend.status === 'interrupted') {
-                return suspend.thread.interruptWith((interrupt ?? suspend.value) as LuaInterruptError)
+            // A fairness pause can outlast the deadline even after settlement.
+            const interrupt = outcome.status === 'interrupted' ? undefined : limitError(suspend.signal, suspend.deadline)
+            if (interrupt) {
+                return suspend.thread.interruptWith(interrupt)
             }
-            if (suspend.status === 'fulfilled') {
-                return suspend.thread.pushReturnValues(suspend.value, true)
+            if (outcome.status === 'interrupted') {
+                return suspend.thread.interruptWith(outcome.error)
             }
-            suspend.thread.pushValue(suspend.value || new Error('promise rejected with no error'))
+            if (outcome.status === 'fulfilled') {
+                return suspend.thread.pushReturnValues(outcome.value, true)
+            }
+            suspend.thread.pushValue(outcome.error || new Error('promise rejected with no error'))
             return this.lua_error(suspend.thread.address)
         }, 'ii')
         this.wasmoon_set_await_hook(awaitHook, resumeHook)
@@ -697,7 +678,7 @@ export default class LuaModule extends LuaBindings {
         if (this.states.size === 1) {
             return (active ?? this.states.values().next().value!).stateToThread(L)
         }
-        this.wasmoon_rawgeti(L, LUA_REGISTRYINDEX, LUA_RIDX_MAINTHREAD)
+        this.lua_rawgeti(L, LUA_REGISTRYINDEX, LUA_RIDX_MAINTHREAD)
         const main = this.lua_tothread(L, -1)
         this.lua_pop(L, 1)
         return this.states.get(main)!.stateToThread(L)
@@ -1322,28 +1303,52 @@ export default class LuaModule extends LuaBindings {
 }
 
 // Common keys fit in eight bytes. Fixed-arity calls avoid a temporary array on cache misses.
-function decodeAscii(h: Uint8Array, p: number, length: number): string {
+function decodeAscii(heap: Uint8Array, pointer: number, length: number): string {
     switch (length) {
         case 1:
-            return String.fromCharCode(h[p])
+            return String.fromCharCode(heap[pointer])
         case 2:
-            return String.fromCharCode(h[p], h[p + 1])
+            return String.fromCharCode(heap[pointer], heap[pointer + 1])
         case 3:
-            return String.fromCharCode(h[p], h[p + 1], h[p + 2])
+            return String.fromCharCode(heap[pointer], heap[pointer + 1], heap[pointer + 2])
         case 4:
-            return String.fromCharCode(h[p], h[p + 1], h[p + 2], h[p + 3])
+            return String.fromCharCode(heap[pointer], heap[pointer + 1], heap[pointer + 2], heap[pointer + 3])
         case 5:
-            return String.fromCharCode(h[p], h[p + 1], h[p + 2], h[p + 3], h[p + 4])
+            return String.fromCharCode(heap[pointer], heap[pointer + 1], heap[pointer + 2], heap[pointer + 3], heap[pointer + 4])
         case 6:
-            return String.fromCharCode(h[p], h[p + 1], h[p + 2], h[p + 3], h[p + 4], h[p + 5])
+            return String.fromCharCode(
+                heap[pointer],
+                heap[pointer + 1],
+                heap[pointer + 2],
+                heap[pointer + 3],
+                heap[pointer + 4],
+                heap[pointer + 5],
+            )
         case 7:
-            return String.fromCharCode(h[p], h[p + 1], h[p + 2], h[p + 3], h[p + 4], h[p + 5], h[p + 6])
+            return String.fromCharCode(
+                heap[pointer],
+                heap[pointer + 1],
+                heap[pointer + 2],
+                heap[pointer + 3],
+                heap[pointer + 4],
+                heap[pointer + 5],
+                heap[pointer + 6],
+            )
         case 8:
-            return String.fromCharCode(h[p], h[p + 1], h[p + 2], h[p + 3], h[p + 4], h[p + 5], h[p + 6], h[p + 7])
+            return String.fromCharCode(
+                heap[pointer],
+                heap[pointer + 1],
+                heap[pointer + 2],
+                heap[pointer + 3],
+                heap[pointer + 4],
+                heap[pointer + 5],
+                heap[pointer + 6],
+                heap[pointer + 7],
+            )
         default: {
             const codes = new Array<number>(length)
             for (let index = 0; index < length; index++) {
-                codes[index] = h[p + index]
+                codes[index] = heap[pointer + index]
             }
             return String.fromCharCode.apply(null, codes)
         }

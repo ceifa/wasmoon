@@ -1,4 +1,4 @@
-import { BoundMethod, raw } from '../marshal'
+import { BoundMethod } from '../marshal'
 import type LuaState from '../state'
 import MultiReturn from '../multireturn'
 import type Thread from '../thread'
@@ -36,16 +36,10 @@ class ProxyTypeExtension extends TypeExtension<any> {
         super(state, 'js_proxy')
 
         this.deferMetatable(() => ({
-            __index: raw((thread) => {
-                const self = thread.module.getReferenceBox(thread.address, 1)
-                thread.pushValue(this.index(self, thread.getValue(2)))
-                return 1
-            }),
-            __newindex: raw((thread) => {
-                const self = thread.module.getReferenceBox(thread.address, 1) as Record<string | number, unknown>
-                self[toJsKey(self, thread.getValue(2))] = thread.getValue(3)
-                return 0
-            }),
+            __index: (self: any, key: unknown) => this.index(self, key),
+            __newindex: (self: any, key: unknown, value: any) => {
+                self[toJsKey(self, key)] = value
+            },
             __tostring: (self: any) => self.toString?.() ?? typeof self,
             __len: (self: any) => self.length || 0,
             __pairs: (self: any) => {

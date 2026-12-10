@@ -142,7 +142,7 @@ export default abstract class LuaTypeExtension<T> {
                 return
             }
         } else {
-            module.wasmoon_rawgeti(L, LUA_REGISTRYINDEX, cacheRef)
+            module.lua_rawgeti(L, LUA_REGISTRYINDEX, cacheRef)
         }
 
         const pointer = module.pushReferenceBox(L, referent)
@@ -166,7 +166,7 @@ export default abstract class LuaTypeExtension<T> {
         // from under it. Weak, so this never outlives the value: once Lua collects it the box goes
         // too, and its __gc releases the reference.
         module.lua_pushvalue(L, -1)
-        module.wasmoon_rawseti(L, -3, pointer)
+        module.lua_rawseti(L, -3, pointer)
         module.lua_remove(L, -2)
     }
 }

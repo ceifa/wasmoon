@@ -5,7 +5,11 @@ import { type LuaGetCache, type LuaPushCache, LuaType } from '../types'
 
 export type TableType = Record<any, any> | any[]
 
-const CACHE_TABLE_KEY = Symbol('wasmoon.pushCacheIndex')
+class PushCache extends Map<unknown, number> {
+    public constructor(public readonly stackIndex: number) {
+        super()
+    }
+}
 
 class TableTypeExtension extends TypeExtension<TableType> {
     public constructor(state: LuaState) {
@@ -38,18 +42,18 @@ class TableTypeExtension extends TypeExtension<TableType> {
      */
     public push(thread: Thread, target: object, cache?: LuaPushCache): void {
         const { module, address: L } = thread
-        const seenMap: LuaPushCache = cache ?? new Map()
-        const ownsCache = !seenMap.has(CACHE_TABLE_KEY)
-        const cacheTableIndex = ownsCache ? thread.getTop() + 1 : seenMap.get(CACHE_TABLE_KEY)!
+        const ownsCache = !(cache instanceof PushCache)
+        let seenMap: PushCache
         if (ownsCache) {
             // One temporary table on the stack holds pushed copies for cycle/sharing resolution,
             // avoiding per-table luaL_ref/luaL_unref churn and permanent registry growth.
+            seenMap = new PushCache(thread.getTop() + 1)
             module.lua_createtable(L, 0, 0)
-            seenMap.set(CACHE_TABLE_KEY, cacheTableIndex)
         } else {
+            seenMap = cache
             const existingSlot = seenMap.get(target)
             if (existingSlot !== undefined) {
-                module.wasmoon_rawgeti(L, cacheTableIndex, existingSlot)
+                module.lua_rawgeti(L, seenMap.stackIndex, existingSlot)
                 return
             }
         }
@@ -59,15 +63,15 @@ class TableTypeExtension extends TypeExtension<TableType> {
             const tableIndex = thread.getTop() + 1
             const keys = Array.isArray(target) ? undefined : Object.keys(target)
             module.lua_createtable(L, keys ? 0 : (target as any[]).length, keys?.length ?? 0)
-            const slot = seenMap.size
+            const slot = seenMap.size + 1
             seenMap.set(target, slot)
             module.lua_pushvalue(L, tableIndex)
-            module.wasmoon_rawseti(L, cacheTableIndex, slot)
+            module.lua_rawseti(L, seenMap.stackIndex, slot)
 
             if (!keys) {
                 for (let i = 0; i < (target as any[]).length; i++) {
                     thread.pushValue((target as any[])[i], seenMap)
-                    module.wasmoon_rawseti(L, tableIndex, i + 1)
+                    module.lua_rawseti(L, tableIndex, i + 1)
                 }
             } else {
                 for (const key of keys) {
@@ -86,9 +90,9 @@ class TableTypeExtension extends TypeExtension<TableType> {
         } finally {
             if (ownsCache) {
                 if (ok) {
-                    module.lua_remove(L, cacheTableIndex)
+                    module.lua_remove(L, seenMap.stackIndex)
                 } else {
-                    thread.setTop(cacheTableIndex - 1)
+                    thread.setTop(seenMap.stackIndex - 1)
                 }
             }
         }

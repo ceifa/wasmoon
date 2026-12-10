@@ -27,14 +27,6 @@ end`
 
 const UPVALUE_INDEX = LUA_REGISTRYINDEX - 1
 
-function readStackArgs(thread: Thread, start: number, count: number): unknown[] {
-    const args = new Array<unknown>(count)
-    for (let i = 0; i < count; i++) {
-        args[i] = thread.getValue(start + i)
-    }
-    return args
-}
-
 export class FunctionTypeExtension extends TypeExtension<FunctionType> {
     private readonly functionRegistry = new FinalizationRegistry((func: number) => {
         if (!this.state.isClosed()) {
@@ -99,21 +91,22 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
                 try {
                     let result: unknown
                     if (typeof reference === 'function') {
-                        result = (reference as FunctionType)(...readStackArgs(calledThread, 1, argsQuantity))
+                        const args = new Array<unknown>(argsQuantity)
+                        for (let i = 0; i < argsQuantity; i++) {
+                            args[i] = calledThread.getValue(i + 1)
+                        }
+                        result = (reference as FunctionType)(...args)
                     } else if (reference instanceof BoundMethod) {
                         const { self } = reference
-                        let start = 1
-                        if (argsQuantity > 0) {
-                            const argType = module.lua_type(calledL, 1)
-                            if (
-                                (argType === LuaType.Userdata && module.getReferenceBox(calledL, 1) === self) ||
-                                (argType === LuaType.Function && calledThread.marshaller.functions.methodAt(calledL, 1)?.target === self)
-                            ) {
-                                // The receiver of a `:` call. The method is called on `self` either way.
-                                start = 2
+                        const args = []
+                        for (let i = 1; i <= argsQuantity; i++) {
+                            const value = calledThread.getValue(i)
+                            // The receiver of a `:` call. The method is called on `self` either way.
+                            if (i !== 1 || value !== self) {
+                                args.push(value)
                             }
                         }
-                        result = reference.target.apply(self, readStackArgs(calledThread, start, argsQuantity - start + 1))
+                        result = reference.target.apply(self, args)
                     } else if (reference instanceof LuaMarshalled && reference.as === 'raw') {
                         const count = (reference.target as LuaRawFunction)(calledThread, argsQuantity) as unknown
                         if (count === SUSPEND) {
@@ -221,8 +214,7 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
             try {
                 // Spelled out rather than shared with async through a helper: this is the call
                 // the interop benchmarks measure, and the extra frame showed up in them.
-                const module = callThread.module
-                const internalType = module.wasmoon_rawgeti(callThread.address, LUA_REGISTRYINDEX, func)
+                const internalType = callThread.module.lua_rawgeti(callThread.address, LUA_REGISTRYINDEX, func)
                 if (internalType !== LuaType.Function) {
                     this.assertHasCallMetamethod(callThread, internalType)
                 }
@@ -233,12 +225,12 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
 
                 // Resumed rather than pcalled, which costs the same and reports a yield as a status
                 // this can name, instead of as Lua's error about yielding outside a coroutine.
-                const status = callThread.resumeRaw(args.length)
-                if (status === LuaReturn.Yield) {
+                const resumed = callThread.resume(args.length)
+                if (resumed.result === LuaReturn.Yield) {
                     throw new Error('cannot yield in a Lua function called synchronously from JS, wrap it with state.async to let it')
                 }
-                callThread.assertOk(status)
-                result = module.readPointer(module.resultCountScratch) >= 1 ? callThread.getValue(1) : null
+                callThread.assertOk(resumed.result)
+                result = resumed.resultCount >= 1 ? callThread.getValue(1) : null
             } catch (err) {
                 leaveRun()
                 this.releaseCallThread(callThread, true)

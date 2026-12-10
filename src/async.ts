@@ -92,10 +92,6 @@ export interface PendingSuspend {
     promise: PromiseLike<unknown>
     signal: AbortSignal | undefined
     deadline: number | undefined
-    stackPointer?: number | undefined
-    savedStack?: Uint8Array | undefined
-    status?: 'fulfilled' | 'rejected' | 'interrupted' | undefined
-    value?: unknown
 }
 
 /** Awaits `promise`, but reports an interruption instead if `signal` aborts or `deadline` passes first. */
