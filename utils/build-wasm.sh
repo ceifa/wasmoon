@@ -26,6 +26,8 @@ COMMON=(
     -s WASM=1
     -s SUPPORT_LONGJMP=wasm
     -I../lua
+    # Hooks Lua's resume without a change to its sources; see the header.
+    -include ../src/native/wasmoon.h
     "${extension[@]}"
     -s MODULARIZE=1
     -s ALLOW_TABLE_GROWTH=1

@@ -233,4 +233,68 @@ describe('Disposal', () => {
             await expect(running).to.eventually.be.rejectedWith('the Lua state is closed')
         })
     })
+
+    it('close should run a finalizer that calls back into JS', async () => {
+        // How many other states the runtime has open decides how the call finds its own.
+        for (const others of [0, 1, 2]) {
+            const lua = await getLua()
+            const state = lua.createState({ memory: { trace: true } })
+            for (let i = 0; i < others; i++) {
+                lua.createState()
+            }
+            class Point {}
+            state.defineType({ name: 'Point', match: (value) => value instanceof Point })
+            const seen = []
+            state.set('log', (value) => {
+                seen.push(value instanceof Point ? 'a point' : value)
+            })
+            state.set('point', new Point())
+            state.doStringSync(`keep = setmetatable({}, { __gc = function() log(point) end })`)
+
+            state.close()
+
+            expect(seen, `${others} other states`).to.be.eql(['a point'])
+            expect(state.memory.used, `${others} other states`).to.be.equal(0)
+            lua.close()
+        }
+    })
+
+    it('a state closed by a function its own script called is freed once that call has unwound', async () => {
+        const lua = await getLua()
+        const state = lua.createState({ memory: { trace: true } })
+        const steps = []
+        state.set('quit', () => state.close())
+        state.set('step', (name) => {
+            steps.push(name)
+        })
+
+        expect(state.doStringSync(`step('before') quit() step('after') return 'done'`)).to.be.equal('done')
+
+        expect(steps).to.be.eql(['before', 'after'])
+        expect(state.isClosed()).to.be.true
+        expect(() => state.doStringSync('return 1')).to.throw('the Lua state is closed')
+
+        await Promise.resolve()
+        expect(state.memory.used).to.be.equal(0)
+        expect(lua.module.states.size).to.be.equal(0)
+    })
+
+    it('a state closed by a function its async run called rejects the run', async () => {
+        const lua = await getLua()
+        const state = lua.createState()
+        state.set('quit', () => state.close())
+
+        await expect(state.doString(`quit() return 'done'`)).to.eventually.be.rejectedWith('the Lua state is closed')
+        expect(lua.module.states.size).to.be.equal(0)
+    })
+
+    it('createState with an invalid option should leave no state behind', async () => {
+        const lua = await getLua()
+
+        expect(() => lua.createState({ libs: ['bogus'] })).to.throw('unknown Lua library')
+        expect(() => lua.createState({ gc: { mode: 'eager' } })).to.throw('unknown garbage collector mode')
+        expect(() => lua.createState({ memory: { trace: true }, gc: { params: { pause: -1 } } })).to.throw(RangeError)
+
+        expect(lua.module.states.size).to.be.equal(0)
+    })
 })

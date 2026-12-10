@@ -95,6 +95,8 @@ export default class LuaGarbageCollector {
 
     private call(what: LuaGcWhat, a = 0, b = 0): number {
         this.state.assertNotClosed()
+        // A collection runs finalizers, which are the script's code like any other.
+        this.state.scriptRuns()
         const result = this.state.module.lua_gc(this.state.address, what, a, b)
         // lua_gc refuses every option while a collection is in progress, which from JS can only
         // mean this was reached from a __gc or __close handler run by the collector itself.

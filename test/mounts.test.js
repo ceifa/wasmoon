@@ -111,6 +111,17 @@ describe('Mounts', () => {
         expect(readFileFromLua(state, '/scripts/outside.txt')).to.be.equal('should stay unreachable')
     })
 
+    it('unmounting with a trailing slash should free the mount point too', async () => {
+        const lua = await LuaRuntime.load()
+        using state = lua.createState()
+        lua.mount('/scripts', hostDir)
+
+        lua.unmount('/scripts/')
+
+        lua.mount('/scripts', hostDir)
+        expect(readFileFromLua(state, '/scripts/inside.txt')).to.be.equal('mounted content')
+    })
+
     describe('validation', () => {
         // Each case is the same call with a different mounts object, so they are listed rather than
         // written out: [what is wrong, mounts, the message it has to be reported with].

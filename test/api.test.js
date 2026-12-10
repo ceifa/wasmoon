@@ -424,6 +424,20 @@ describe('defineType', () => {
             expect(await state.doString('return epoch')).to.be.equal(86_400_000)
         })
     })
+
+    it('a definition that failed leaves the name free for the corrected one', async () => {
+        using state = await getState()
+        class Token {}
+
+        expect(() => state.defineType({ name: 'Token', match: () => false, metatable: { __index: Symbol('not a value') } })).to.throw(
+            'not supported by Lua',
+        )
+        expect(state.getTop()).to.be.equal(0)
+
+        state.defineType({ name: 'Token', match: (value) => value instanceof Token })
+        state.set('token', new Token())
+        expect(await state.doString('return tostring(token)')).to.match(/^Token: /)
+    })
 })
 
 describe('defineClass', () => {
@@ -678,6 +692,19 @@ describe('defineClass', () => {
         state.set('Vector', Vector)
 
         expect(await state.doString('return Vector(3, 4):add(Vector(1, 1)).x')).to.be.equal(4)
+    })
+
+    it('a definition that failed leaves the name free for the corrected one', async () => {
+        using state = await getState()
+        class Vector {}
+
+        expect(() => state.defineClass(Vector, { metamethods: { __gc: () => {} } })).to.throw('defineClass cannot replace __gc')
+        expect(() => state.defineClass(Vector, { metamethods: { __len: Symbol('not a function') } })).to.throw('not supported by Lua')
+        expect(state.getTop()).to.be.equal(0)
+
+        state.defineClass(Vector)
+        state.set('vector', new Vector())
+        expect(await state.doString('return tostring(vector)')).to.match(/^Vector: /)
     })
 })
 

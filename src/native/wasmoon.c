@@ -1,3 +1,4 @@
+#include "lauxlib.h"
 #include "lua.h"
 
 /* Matches the iteration order used to copy a table into a JS array. Empty tables
@@ -81,6 +82,7 @@ void wasmoon_rawseti(lua_State *L, int idx, double n) {
 
 static lua_CFunction await_hook;
 static int (*resume_hook)(int);
+static void (*resume_done_hook)(void);
 
 static int wasmoon_jsfunction(lua_State *L) {
     lua_CFunction call_hook = (lua_CFunction)lua_touserdata(L, lua_upvalueindex(2));
@@ -91,13 +93,122 @@ static int wasmoon_jsfunction(lua_State *L) {
     return n;
 }
 
-void wasmoon_set_await_hook(lua_CFunction hook, int (*resume)(int)) {
+void wasmoon_set_await_hook(lua_CFunction hook, int (*resume)(int), void (*done)(void)) {
     await_hook = hook;
     resume_hook = resume;
+    resume_done_hook = done;
+}
+
+/*
+ * lua_resume for a run an await can suspend. A run that was suspended comes back to life from the
+ * await hook's promise and ends with no JS frame under it, so this is the only place that can tell
+ * the JS side its Lua is no longer running: the done hook, set along with the other two.
+ */
+int wasmoon_resume(lua_State *L, lua_State *from, int nargs, int *nres) {
+    int status = lua_resume(L, from, nargs, nres);
+    if (resume_done_hook) {
+        resume_done_hook();
+    }
+    return status;
 }
 
 /* Pops the reference box already on the stack and pushes the closure over it and call_hook. */
 void wasmoon_push_jsfunction(lua_State *L, lua_CFunction call_hook) {
     lua_pushlightuserdata(L, (void *)call_hook);
     lua_pushcclosure(L, wasmoon_jsfunction, 2);
+}
+
+/*
+ * The debug hook that enforces a run's limits. Lua keeps a hook per coroutine and a new one copies
+ * its creator's, which leaves a coroutine made outside of a limited run without it, and one made
+ * inside of one with it for good. So each coroutine takes on, as it is resumed, what the coroutine
+ * resuming it has: wasmoon_onresume is what Lua's luai_userstateresume expands to in this build
+ * (see wasmoon.h). A hook the script set through the debug library is left alone unless one of the
+ * two has ours.
+ */
+
+static lua_Hook limit_hook;
+
+void wasmoon_set_limit_hook(lua_Hook hook) {
+    limit_hook = hook;
+}
+
+void wasmoon_onresume(lua_State *L, lua_State *from) {
+    if (limit_hook == NULL || from == NULL) {
+        return;
+    }
+    if (lua_gethook(from) == limit_hook) {
+        int count = lua_gethookcount(from);
+        if (lua_gethook(L) != limit_hook || lua_gethookcount(L) != count) {
+            lua_sethook(L, limit_hook, LUA_MASKCOUNT, count);
+        }
+    } else if (lua_gethook(L) == limit_hook) {
+        lua_sethook(L, NULL, 0, 0);
+    }
+}
+
+/*
+ * What JS reaches for with no Lua call under it, where an error has nowhere to unwind to and ends
+ * in Lua's panic. An __index or __newindex on the globals table and a __tostring are script code
+ * that can raise, so each of these runs the access under a pcall of its own.
+ */
+
+/* Whether the globals table has no metatable, and so nothing an access to it could call. That is
+ * nearly every state, which then skips the pcall: it costs several times what the access does. */
+int wasmoon_globals_plain(lua_State *L) {
+    lua_rawgeti(L, LUA_REGISTRYINDEX, LUA_RIDX_GLOBALS);
+    int plain = !lua_getmetatable(L, -1);
+    lua_pop(L, plain ? 1 : 2);
+    return plain;
+}
+
+static int getglobal_protected(lua_State *L) {
+    lua_getglobal(L, (const char *)lua_touserdata(L, 1));
+    return 1;
+}
+
+/* lua_getglobal, returning the type of the value it pushed or, negated, the status of the error
+ * it pushed in its place. */
+int wasmoon_getglobal(lua_State *L, const char *name) {
+    if (wasmoon_globals_plain(L)) {
+        return lua_getglobal(L, name);
+    }
+    lua_pushcfunction(L, getglobal_protected);
+    lua_pushlightuserdata(L, (void *)name);
+    int status = lua_pcall(L, 1, 1, 0);
+    return status == LUA_OK ? lua_type(L, -1) : -status;
+}
+
+static int setglobal_protected(lua_State *L) {
+    lua_setglobal(L, (const char *)lua_touserdata(L, 1));
+    return 0;
+}
+
+/* lua_setglobal of the value on top, returning the status. An error takes the value's place. */
+int wasmoon_setglobal(lua_State *L, const char *name) {
+    if (wasmoon_globals_plain(L)) {
+        lua_setglobal(L, name);
+        return LUA_OK;
+    }
+    lua_pushcfunction(L, setglobal_protected);
+    lua_pushlightuserdata(L, (void *)name);
+    lua_rotate(L, -3, -1);
+    return lua_pcall(L, 2, 0, 0);
+}
+
+static int tolstring_protected(lua_State *L) {
+    luaL_tolstring(L, 1, NULL);
+    return 1;
+}
+
+/* luaL_tolstring, with what a value prints as without a __tostring when its own raised. */
+const char *wasmoon_tolstring(lua_State *L, int idx, size_t *len) {
+    idx = lua_absindex(L, idx);
+    lua_pushcfunction(L, tolstring_protected);
+    lua_pushvalue(L, idx);
+    if (lua_pcall(L, 1, 1, 0) != LUA_OK) {
+        lua_pop(L, 1);
+        lua_pushfstring(L, "%s: %p", luaL_typename(L, idx), lua_topointer(L, idx));
+    }
+    return lua_tolstring(L, -1, len);
 }

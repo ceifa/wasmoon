@@ -24,7 +24,12 @@ export default class DefinedTypeExtension<T = unknown> extends TypeExtension<T> 
         // A type that converts lives in Lua as a table, with no reference to release.
         this.boxed = !this.toLua && !this.fromLua
 
-        this.defineMetatable(definition.metatable, { exclusive: true, boxed: this.boxed })
+        try {
+            this.defineMetatable(definition.metatable, { exclusive: true, boxed: this.boxed })
+        } catch (error) {
+            this.release()
+            throw error
+        }
     }
 
     /** Whether Lua tables whose metatable is merely named after this type are read through it. */

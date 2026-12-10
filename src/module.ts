@@ -459,7 +459,19 @@ export default class LuaModule extends LuaBindings {
     /** Which filesystem this module was loaded with, as {@link LuaModuleOptions.fs}. */
     public readonly fs: LuaFileSystem
 
-    declare public wasmoon_set_await_hook: (hook: number, resumeHook: number) => void
+    declare public wasmoon_set_await_hook: (hook: number, resumeHook: number, doneHook: number) => void
+    /** Tells the wasm side which debug hook is the limit one, which a resumed coroutine inherits. */
+    declare public wasmoon_set_limit_hook: (hook: number) => void
+    /**
+     * `lua_getglobal` under a pcall, so an `__index` on the globals table that raises is an error
+     * rather than a panic. Returns the type of the value pushed or, negated, the status of the
+     * error pushed in its place.
+     */
+    declare public wasmoon_getglobal: (L: LuaAddress, name: string) => number
+    /** `lua_setglobal` under a pcall, returning its status. An error takes the value's place. */
+    declare public wasmoon_setglobal: (L: LuaAddress, name: string) => LuaReturn
+    /** Whether the globals table has no metatable, which is when the two above skip their pcall. */
+    declare public wasmoon_globals_plain: (L: LuaAddress) => number
     declare public wasmoon_push_jsfunction: (L: LuaAddress, callHook: number) => void
     declare public wasmoon_push_cached: (L: LuaAddress, cacheRef: number, index: number, expectedType: LuaType) => number
     declare public wasmoon_metatable_ptr: (L: LuaAddress, idx: number) => LuaAddress
@@ -488,6 +500,7 @@ export default class LuaModule extends LuaBindings {
     // NUL-terminated string marshalling. These work on pointers and explicit lengths instead.
     private readonly rawLuaToLString: (L: LuaAddress, idx: number, len: number) => number
     private readonly rawLuaLToLString: (L: LuaAddress, idx: number, len: number) => number
+    private readonly rawProtectedToLString: (L: LuaAddress, idx: number, len: number) => number
     private readonly rawLuaPushString: (L: LuaAddress, s: number) => number
 
     // C writes these immediately before returning and we read them straight after with no
@@ -517,7 +530,10 @@ export default class LuaModule extends LuaBindings {
     public readonly mainStackPointer: number
     /** Whether the platform has JSPI. Without it an `:await()` is an error and everything else works. */
     public readonly jspiSupported: boolean
-    /** `lua_resume` wrapped in `WebAssembly.promising`, or the plain export where there is no JSPI. */
+    /**
+     * `lua_resume` wrapped in `WebAssembly.promising`, or the plain export where there is no JSPI.
+     * Through `wasmoon_resume`, which reports the end of a run that was suspended on the way.
+     */
     public readonly suspendableResume: (...args: Parameters<LuaModule['lua_resume']>) => Promise<LuaReturn> | LuaReturn
     /**
      * Set true only while a promising resume is the innermost driver on the stack, so an `:await()`
@@ -531,6 +547,8 @@ export default class LuaModule extends LuaBindings {
      * is reentrancy safe.
      */
     public pendingSuspend: PendingSuspend | undefined
+    /** What `Thread.callProtected` is running under its pcall, read by the C function it pushed. */
+    public protectedBody: (() => void) | undefined
     /** The innermost Lua driver. Installed only while entering or continuing Lua. */
     public activeRun: Thread | undefined
     private asyncSteps = 0
@@ -546,6 +564,10 @@ export default class LuaModule extends LuaBindings {
     private stringBuffer = 0
     private stringBufferCapacity = 0
     private stringBufferView: Uint8Array | undefined
+    /** Set while {@link withCString} has lent the shared buffer out, so nothing else writes to it. */
+    private stringBufferLent = false
+    /** The pointer of the debug hook that enforces limits, once a run has needed it. */
+    public limitHook = 0
     private awaitHookInstalled = false
     // Initialized together on the first short ASCII read. Numeric-only runtimes need no cache.
     // Empty slots hold '', which no non-empty read can match, under a hash of 0.
@@ -569,8 +591,13 @@ export default class LuaModule extends LuaBindings {
         this.rawLuaGc = this.exported('lua_gc')
         this.rawLuaToLString = this.exported('lua_tolstring')
         this.rawLuaLToLString = this.exported('luaL_tolstring')
+        this.rawProtectedToLString = this.exported('wasmoon_tolstring')
         this.rawLuaPushString = this.exported('lua_pushstring')
         this.wasmoon_set_await_hook = this.exported('wasmoon_set_await_hook')
+        this.wasmoon_set_limit_hook = this.exported('wasmoon_set_limit_hook')
+        this.wasmoon_getglobal = this.wrapWithStringArguments(this.exported('wasmoon_getglobal'), 'nns')
+        this.wasmoon_setglobal = this.wrapWithStringArguments(this.exported('wasmoon_setglobal'), 'nns')
+        this.wasmoon_globals_plain = this.exported('wasmoon_globals_plain')
         this.wasmoon_push_jsfunction = this.exported('wasmoon_push_jsfunction')
         this.wasmoon_push_cached = this.exported('wasmoon_push_cached')
         this.wasmoon_metatable_ptr = this.exported('wasmoon_metatable_ptr')
@@ -587,7 +614,7 @@ export default class LuaModule extends LuaBindings {
 
         this.mainStackPointer = this.stackSave()
         this.jspiSupported = canSuspend()
-        this.suspendableResume = this.jspiSupported ? WebAssembly.promising(this.lua_resume) : this.lua_resume
+        this.suspendableResume = this.jspiSupported ? WebAssembly.promising(this.exported('wasmoon_resume')) : this.lua_resume
     }
 
     /** Installs the JSPI suspend/resume hooks on first `:await()`, so sync runtimes skip them. */
@@ -647,6 +674,7 @@ export default class LuaModule extends LuaBindings {
             this.stackRestore(stackPointer)
             this.stackCanSuspend = true
             this.activeRun = suspend.run
+            suspend.run.scriptRuns()
 
             // A fairness pause can outlast the deadline even after settlement.
             const interrupt = outcome.status === 'interrupted' ? undefined : limitError(suspend.signal, suspend.deadline)
@@ -662,7 +690,14 @@ export default class LuaModule extends LuaBindings {
             suspend.thread.pushValue(outcome.error || new Error('promise rejected with no error'))
             return this.lua_error(suspend.thread.address)
         }, 'ii')
-        this.wasmoon_set_await_hook(awaitHook, resumeHook)
+        // A run that was suspended ends with nothing of ours under it on the JS stack: the driver
+        // only hears of it from a promise reaction, which comes after whatever the script queued
+        // on its way out. Until then nothing must take the finished run for one still running.
+        const doneHook = this.addFunction((): void => {
+            this.activeRun = undefined
+            this.stackCanSuspend = false
+        }, 'v')
+        this.wasmoon_set_await_hook(awaitHook, resumeHook, doneHook)
     }
 
     /** Resolves any `lua_State*` to its Thread wrapper, avoiding wasm calls on the hot path. */
@@ -731,8 +766,10 @@ export default class LuaModule extends LuaBindings {
     public unmount(virtualPath: string): void {
         this.filesystem.unmount(virtualPath)
         // Dropped only once Emscripten agrees it was a mount point, so a failed unmount leaves the
-        // bookkeeping matching what is actually mounted.
-        const index = this.mounts.findIndex((mount) => mount.virtualPath === virtualPath)
+        // bookkeeping matching what is actually mounted. Compared the way resolveMount stored it,
+        // which is without the trailing slash Emscripten accepts here too.
+        const mountPoint = virtualPath.replace(/\/+$/, '')
+        const index = this.mounts.findIndex((mount) => mount.virtualPath === mountPoint)
         if (index >= 0) {
             this.mounts.splice(index, 1)
         }
@@ -749,6 +786,15 @@ export default class LuaModule extends LuaBindings {
     /** Goes through the `__tostring` metamethod, which leaves the result on the stack. */
     public luaL_tolstring(L: LuaAddress, idx: number, len: number | null = null): string {
         return this.toLString(this.rawLuaLToLString, L, idx, len)
+    }
+
+    /**
+     * {@link luaL_tolstring} for a caller with no Lua call under it to catch what a `__tostring`
+     * raises: such a value reads as it would without the metamethod, `table: 0x...`. Leaves the
+     * result on the stack all the same.
+     */
+    public protectedToLString(L: LuaAddress, idx: number): string {
+        return this.toLString(this.rawProtectedToLString, L, idx, null)
     }
 
     public lua_tobytes(L: LuaAddress, idx: number): Uint8Array | undefined {
@@ -846,18 +892,23 @@ export default class LuaModule extends LuaBindings {
 
     /**
      * Calls `use` with a NUL terminated copy of `value` in wasm memory, valid only for that call.
-     * Reuses the shared string buffer, so `use` must not push another string of its own.
+     * The shared string buffer is lent out for as long as `use` runs: Lua reads a chunk out of it
+     * while parsing, and a collection in the middle of that can run a finalizer that pushes a
+     * string of its own, which then gets an allocation instead of the bytes still being read.
      */
     public withCString<T>(value: string, use: (pointer: number, length: number) => T): T {
         // The NUL is not part of the length, but a caller that reads the pointer as a C string
         // (a chunk name, say) needs it there.
         const capacity = value.length * MAX_UTF8_BYTES_PER_CHAR + 1
         const pointer = this.acquireStringBuffer(capacity)
+        const lent = this.stringBufferLent
+        this.stringBufferLent = true
         try {
             const written = this.writeString(value, pointer, capacity - 1)
             this.heap[pointer + written] = 0
             return use(pointer, written)
         } finally {
+            this.stringBufferLent = lent
             this.releaseStringBuffer(pointer)
         }
     }
@@ -1141,8 +1192,9 @@ export default class LuaModule extends LuaBindings {
     }
 
     private acquireStringBuffer(size: number): number {
-        if (size > REUSABLE_STRING_BUFFER_LIMIT) {
-            const pointer = this.emscripten._malloc(size)
+        if (size > REUSABLE_STRING_BUFFER_LIMIT || this.stringBufferLent) {
+            // Never zero bytes, which malloc may answer with the null this takes for a failure.
+            const pointer = this.emscripten._malloc(size || 1)
             if (!pointer) {
                 throw new Error(`failed to allocate ${size} bytes for a string`)
             }
