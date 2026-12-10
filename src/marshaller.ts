@@ -191,8 +191,9 @@ export default class Marshaller {
             case 'copy':
                 if (typeof target === 'function') {
                     this.functions.push(thread, target as (...args: any[]) => unknown)
-                } else {
-                    this.tables.push(thread, target, cache)
+                } else if (!this.tables.push(thread, target, cache)) {
+                    // The table copied for this object earlier in the same push, metatable and all.
+                    break
                 }
                 if (wrapped.metatable) {
                     thread.setMetatable(-1, wrapped.metatable)

@@ -381,7 +381,8 @@ async function run({ argv, actions, forceInteractive, showVersion, ignoreEnv, sc
             for (const scriptArg of scriptArgs) {
                 thread.pushValue(scriptArg)
             }
-            await thread.run(scriptArgs.length)
+            // Closed if the script fails, as the pcall of the reference implementation closes it.
+            await thread.run(scriptArgs.length, undefined, true)
         } finally {
             thread.close()
             state.setTop(stackTop)

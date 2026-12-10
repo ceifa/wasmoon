@@ -42,7 +42,8 @@ try {
 ```
 
 Loading the module is the expensive part, so keep one `LuaRuntime` around and create a state per
-sandbox. `lua.close()` closes every state created from it, and both types support `using`:
+sandbox. `lua.close()` closes every state created from it, and both types support `using`. A state
+closed by a function its own script is calling is freed once that script has run to its end:
 
 ```js
 await using lua = await LuaRuntime.load()
@@ -193,6 +194,10 @@ called calling back into Lua, stays within the outer one's limits as well as its
 outlast its deadline, it spends from its budget (counted in steps of a thousand instructions), and
 its signal aborts it. A run that goes on after its caller returns, as every asynchronous one does,
 is on its own.
+
+A coroutine is limited by the run that resumes it, whenever it was created. A `pcall` that catches
+an interrupt leaves the script up to a thousand instructions to wind down in; from the next
+interrupt on there is one for every instruction, so a loop of `pcall`s does not outlast the limit.
 
 `createState({ memory: { max } })` caps what a state may allocate, and `state.memory.max` changes it.
 

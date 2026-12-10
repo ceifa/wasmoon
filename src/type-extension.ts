@@ -77,28 +77,60 @@ export default abstract class LuaTypeExtension<T> {
         const module = state.module
         const L = state.address
 
-        if (module.luaL_newmetatable(L, this.name)) {
-            const metatableIndex = module.lua_gettop(L)
-            state.marshaller.owners.set(module.lua_topointer(L, metatableIndex), this)
-
-            if (boxed) {
-                module.lua_pushstring(L, 'protected metatable')
-                module.lua_setfield(L, metatableIndex, '__metatable')
-
-                module.lua_pushcclosure(L, module.referenceGcFunction(), 0)
-                module.lua_setfield(L, metatableIndex, '__gc')
-            }
-
-            for (const key in metamethods) {
-                const value = metamethods[key]
-                state.pushValue(typeof value === 'object' && value !== null && !(value instanceof LuaMarshalled) ? copy(value) : value)
-                module.lua_setfield(L, metatableIndex, key)
-            }
-        } else if (exclusive) {
-            module.lua_pop(L, 1)
-            throw new Error(`the name '${this.name}' is already taken in this state`)
-        }
+        const created = module.luaL_newmetatable(L, this.name) !== 0
         // Whether created here or found, the metatable is on the stack.
+        const metatableIndex = module.lua_gettop(L)
+        try {
+            if (created) {
+                state.marshaller.owners.set(module.lua_topointer(L, metatableIndex), this)
+
+                if (boxed) {
+                    module.lua_pushstring(L, 'protected metatable')
+                    module.lua_setfield(L, metatableIndex, '__metatable')
+
+                    module.lua_pushcclosure(L, module.referenceGcFunction(), 0)
+                    module.lua_setfield(L, metatableIndex, '__gc')
+                }
+
+                for (const key in metamethods) {
+                    const value = metamethods[key]
+                    state.pushValue(typeof value === 'object' && value !== null && !(value instanceof LuaMarshalled) ? copy(value) : value)
+                    module.lua_setfield(L, metatableIndex, key)
+                }
+            } else if (exclusive) {
+                throw new Error(`the name '${this.name}' is already taken in this state`)
+            }
+        } catch (error) {
+            // Half a metatable would be found by the next attempt and taken for a whole one.
+            if (created) {
+                this.dropMetatable()
+            }
+            throw error
+        } finally {
+            module.lua_settop(L, metatableIndex - 1)
+        }
+    }
+
+    /**
+     * Undoes a definition that failed part way -- the constructor's claim on the name and the
+     * metatable {@link defineMetatable} registered -- so that the name is free for the corrected
+     * one. Only ever a metatable this extension created: one it merely found is somebody else's.
+     */
+    protected release(): void {
+        this.state.marshaller.names.delete(this.name)
+        this.dropMetatable()
+    }
+
+    private dropMetatable(): void {
+        const { module, address: L, marshaller } = this.state
+        if (module.luaL_getmetatable(L, this.name) !== LuaType.Nil) {
+            const pointer = module.lua_topointer(L, -1)
+            if (marshaller.owners.get(pointer) === this) {
+                marshaller.owners.delete(pointer)
+                module.lua_pushnil(L)
+                module.lua_setfield(L, LUA_REGISTRYINDEX, this.name)
+            }
+        }
         module.lua_pop(L, 1)
     }
 
@@ -126,9 +158,10 @@ export default abstract class LuaTypeExtension<T> {
      */
     protected pushReference(thread: Thread, referent: unknown, wrapClosure?: (L: LuaAddress) => void): void {
         if (this.deferredMetamethods !== undefined) {
-            const metamethods = this.deferredMetamethods
+            // Forgotten only once the metatable exists, so that a failure here is tried again by
+            // the next push instead of leaving the type without one for good.
+            this.defineMetatable(this.deferredMetamethods())
             this.deferredMetamethods = undefined
-            this.defineMetatable(metamethods())
         }
 
         const module = thread.module

@@ -39,8 +39,10 @@ class TableTypeExtension extends TypeExtension<TableType> {
      * Copies an object or array into a new Lua table. Handing the cache on to the values inside is
      * what makes the copy a deep one: a push that carries one copies the objects it meets, whatever
      * the state would otherwise do with them.
+     * @returns false when `target` was already copied within the same push, and what is on the
+     * stack is that table again rather than a new one.
      */
-    public push(thread: Thread, target: object, cache?: LuaPushCache): void {
+    public push(thread: Thread, target: object, cache?: LuaPushCache): boolean {
         const { module, address: L } = thread
         const ownsCache = !(cache instanceof PushCache)
         let seenMap: PushCache
@@ -54,7 +56,7 @@ class TableTypeExtension extends TypeExtension<TableType> {
             const existingSlot = seenMap.get(target)
             if (existingSlot !== undefined) {
                 module.lua_rawgeti(L, seenMap.stackIndex, existingSlot)
-                return
+                return false
             }
         }
 
@@ -96,6 +98,7 @@ class TableTypeExtension extends TypeExtension<TableType> {
                 }
             }
         }
+        return true
     }
 
     private readTableValues(thread: Thread, index: number, seenMap: LuaGetCache, table: TableType, isArray: boolean): void {
@@ -105,13 +108,19 @@ class TableTypeExtension extends TypeExtension<TableType> {
 
         module.lua_pushnil(L)
         let i = 0
-        while (module.lua_next(L, index)) {
-            if (isArray) {
-                ;(table as any[])[i++] = thread.getValue(valueIndex, undefined, seenMap)
-            } else {
-                ;(table as Record<string, any>)[this.readKey(thread, keyIndex)] = thread.getValue(valueIndex, undefined, seenMap)
+        try {
+            while (module.lua_next(L, index)) {
+                if (isArray) {
+                    ;(table as any[])[i++] = thread.getValue(valueIndex, undefined, seenMap)
+                } else {
+                    ;(table as Record<string, any>)[this.readKey(thread, keyIndex)] = thread.getValue(valueIndex, undefined, seenMap)
+                }
+                module.lua_pop(L, 1)
             }
-            module.lua_pop(L, 1)
+        } catch (error) {
+            // A value with no JS representation stops the walk with its key and itself still here.
+            thread.setTop(keyIndex - 1)
+            throw error
         }
     }
 
