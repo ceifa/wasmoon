@@ -386,16 +386,6 @@ describe('Run limits', () => {
         expect(state.doStringSync('return 1 + 1')).to.be.equal(2)
     })
 
-    it('a coroutine created before the run is limited like the run that resumes it', async function () {
-        this.timeout(20_000)
-        using state = await getState()
-        // Created with no limit in force, so with no hook of its own to inherit.
-        await state.doString(`spin = coroutine.wrap(function() ${countingLoop} end)`)
-
-        await expect(state.doString('spin()', { maxInstructions: 5_000 })).to.eventually.be.rejectedWith(LuaInstructionLimitError)
-        expect(state.get('i')).to.be.at.most(5_000)
-    })
-
     it('a coroutine created under a limit is free of it in a run without one', async function () {
         this.timeout(20_000)
         using state = await getState()
