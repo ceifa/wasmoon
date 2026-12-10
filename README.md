@@ -195,9 +195,11 @@ outlast its deadline, it spends from its budget (counted in steps of a thousand 
 its signal aborts it. A run that goes on after its caller returns, as every asynchronous one does,
 is on its own.
 
-A coroutine is limited by the run that resumes it, whenever it was created. A `pcall` that catches
-an interrupt leaves the script up to a thousand instructions to wind down in; from the next
-interrupt on there is one for every instruction, so a loop of `pcall`s does not outlast the limit.
+A `pcall` that catches an interrupt leaves the script up to a thousand instructions to wind down
+in; from the next interrupt on there is one for every instruction, so a loop of `pcall`s does not
+outlast the limit. The limits reach every coroutine created while a run had one, and none created
+by a run that had no limit at all: resumed later by a run that has, such a coroutine runs unchecked.
+Limits given to `createState` leave no run without.
 
 `createState({ memory: { max } })` caps what a state may allocate, and `state.memory.max` changes it.
 

@@ -113,8 +113,11 @@ const INITIAL_STRING_BUFFER_SIZE = 256
 const REUSABLE_STRING_BUFFER_LIMIT = 64 * 1024
 // Worst case UTF-8 expansion for a JS (UTF-16) string.
 const MAX_UTF8_BYTES_PER_CHAR = 3
-// LUA_RIDX_MAINTHREAD from lua.h.
+// LUA_RIDX_GLOBALS and LUA_RIDX_MAINTHREAD from lua.h.
+const LUA_RIDX_GLOBALS = 2
 const LUA_RIDX_MAINTHREAD = 3
+// Room for a lua_Debug, which is 112 bytes in this build, for the calls that only need one to exist.
+const LUA_DEBUG_SIZE = 256
 
 // C string arguments are nearly always a fixed name -- a metatable name, '__name', a global or a
 // table key -- so their encoded form is kept instead of being rebuilt on every call. Bounded in
@@ -475,19 +478,7 @@ export default class LuaModule extends LuaBindings {
     /** Which filesystem this module was loaded with, as {@link LuaModuleOptions.fs}. */
     public readonly fs: LuaFileSystem
 
-    declare public wasmoon_set_await_hook: (hook: number, resumeHook: number, doneHook: number) => void
-    /** Tells the wasm side which debug hook is the limit one, which a resumed coroutine inherits. */
-    declare public wasmoon_set_limit_hook: (hook: number) => void
-    /**
-     * `lua_getglobal` under a pcall, so an `__index` on the globals table that raises is an error
-     * rather than a panic. Returns the type of the value pushed or, negated, the status of the
-     * error pushed in its place.
-     */
-    declare public wasmoon_getglobal: (L: LuaAddress, name: string) => number
-    /** `lua_setglobal` under a pcall, returning its status. An error takes the value's place. */
-    declare public wasmoon_setglobal: (L: LuaAddress, name: string) => LuaReturn
-    /** Whether the globals table has no metatable, which is when the two above skip their pcall. */
-    declare public wasmoon_globals_plain: (L: LuaAddress) => number
+    declare public wasmoon_set_await_hook: (hook: number, resumeHook: number) => void
     declare public wasmoon_push_jsfunction: (L: LuaAddress, callHook: number) => void
     declare public wasmoon_push_cached: (L: LuaAddress, cacheRef: number, index: number, expectedType: LuaType) => number
     declare public wasmoon_metatable_ptr: (L: LuaAddress, idx: number) => LuaAddress
@@ -516,7 +507,6 @@ export default class LuaModule extends LuaBindings {
     // NUL-terminated string marshalling. These work on pointers and explicit lengths instead.
     private readonly rawLuaToLString: (L: LuaAddress, idx: number, len: number) => number
     private readonly rawLuaLToLString: (L: LuaAddress, idx: number, len: number) => number
-    private readonly rawProtectedToLString: (L: LuaAddress, idx: number, len: number) => number
     private readonly rawLuaPushString: (L: LuaAddress, s: number) => number
 
     // C writes these immediately before returning and we read them straight after with no
@@ -538,6 +528,8 @@ export default class LuaModule extends LuaBindings {
      * of the limit that was actually hit.
      */
     public readonly interruptToken: number
+    /** A `lua_Debug` for the calls that take one and whose answer is their return value. */
+    private readonly debugScratch: number
     /**
      * The wasm stack pointer while control is in JS with none of our wasm frames below, captured
      * once. A suspension frees the C stack from the run's frontier up to here, and restores it
@@ -546,10 +538,7 @@ export default class LuaModule extends LuaBindings {
     public readonly mainStackPointer: number
     /** Whether the platform has JSPI. Without it an `:await()` is an error and everything else works. */
     public readonly jspiSupported: boolean
-    /**
-     * `lua_resume` wrapped in `WebAssembly.promising`, or the plain export where there is no JSPI.
-     * Through `wasmoon_resume`, which reports the end of a run that was suspended on the way.
-     */
+    /** `lua_resume` wrapped in `WebAssembly.promising`, or the plain export where there is no JSPI. */
     public readonly suspendableResume: (...args: Parameters<LuaModule['lua_resume']>) => Promise<LuaReturn> | LuaReturn
     /**
      * Set true only while a promising resume is the innermost driver on the stack, so an `:await()`
@@ -564,9 +553,14 @@ export default class LuaModule extends LuaBindings {
      */
     public pendingSuspend: PendingSuspend | undefined
     /** What `Thread.callProtected` is running under its pcall, read by the C function it pushed. */
-    public protectedBody: (() => void) | undefined
+    public protectedBody: (() => number) | undefined
     /** The innermost Lua driver. Installed only while entering or continuing Lua. */
     public activeRun: Thread | undefined
+    /**
+     * The run {@link activeRun} was last set to by the resume hook rather than by a driver on the
+     * JS stack, which is the one case nothing unsets it in time: see {@link enclosingRun}.
+     */
+    public resumedRun: Thread | undefined
     private asyncSteps = 0
 
     /** Amortized fairness across all runs; the common step allocates nothing. */
@@ -582,8 +576,6 @@ export default class LuaModule extends LuaBindings {
     private stringBufferView: Uint8Array | undefined
     /** Set while {@link withCString} has lent the shared buffer out, so nothing else writes to it. */
     private stringBufferLent = false
-    /** The pointer of the debug hook that enforces limits, once a run has needed it. */
-    public limitHook = 0
     private awaitHookInstalled = false
     // Initialized together on the first short ASCII read. Numeric-only runtimes need no cache.
     // Empty slots hold '', which no non-empty read can match, under a hash of 0.
@@ -607,19 +599,14 @@ export default class LuaModule extends LuaBindings {
         this.rawLuaGc = this.exported('lua_gc')
         this.rawLuaToLString = this.exported('lua_tolstring')
         this.rawLuaLToLString = this.exported('luaL_tolstring')
-        this.rawProtectedToLString = this.exported('wasmoon_tolstring')
         this.rawLuaPushString = this.exported('lua_pushstring')
         this.wasmoon_set_await_hook = this.exported('wasmoon_set_await_hook')
-        this.wasmoon_set_limit_hook = this.exported('wasmoon_set_limit_hook')
-        this.wasmoon_getglobal = this.wrapWithStringArguments(this.exported('wasmoon_getglobal'), 'nns')
-        this.wasmoon_setglobal = this.wrapWithStringArguments(this.exported('wasmoon_setglobal'), 'nns')
-        this.wasmoon_globals_plain = this.exported('wasmoon_globals_plain')
         this.wasmoon_push_jsfunction = this.exported('wasmoon_push_jsfunction')
         this.wasmoon_push_cached = this.exported('wasmoon_push_cached')
         this.wasmoon_metatable_ptr = this.exported('wasmoon_metatable_ptr')
 
         // One scratch block for all out parameters plus the unique interrupt token address.
-        const scratch = module._malloc(5 * PointerSize)
+        const scratch = module._malloc(5 * PointerSize + LUA_DEBUG_SIZE)
         if (!scratch) {
             throw new Error('failed to allocate the scratch buffers for C out parameters')
         }
@@ -627,10 +614,11 @@ export default class LuaModule extends LuaBindings {
         this.resultCountScratch = scratch + PointerSize
         this.gcArgsScratch = scratch + 2 * PointerSize
         this.interruptToken = scratch + 4 * PointerSize
+        this.debugScratch = scratch + 5 * PointerSize
 
         this.mainStackPointer = this.stackSave()
         this.jspiSupported = canSuspend()
-        this.suspendableResume = this.jspiSupported ? WebAssembly.promising(this.exported('wasmoon_resume')) : this.lua_resume
+        this.suspendableResume = this.jspiSupported ? WebAssembly.promising(this.lua_resume) : this.lua_resume
     }
 
     /** Installs the JSPI suspend/resume hooks on first `:await()`, so sync runtimes skip them. */
@@ -690,6 +678,7 @@ export default class LuaModule extends LuaBindings {
             this.stackRestore(stackPointer)
             this.stackCanSuspend = true
             this.activeRun = suspend.run
+            this.resumedRun = suspend.run
             suspend.run.scriptRuns()
 
             // A fairness pause can outlast the deadline even after settlement.
@@ -706,14 +695,39 @@ export default class LuaModule extends LuaBindings {
             suspend.thread.pushValue(outcome.error || new Error('promise rejected with no error'))
             return this.lua_error(suspend.thread.address)
         }, 'ii')
-        // A run that was suspended ends with nothing of ours under it on the JS stack: the driver
-        // only hears of it from a promise reaction, which comes after whatever the script queued
-        // on its way out. Until then nothing must take the finished run for one still running.
-        const doneHook = this.addFunction((): void => {
-            this.activeRun = undefined
-            this.stackCanSuspend = false
-        }, 'v')
-        this.wasmoon_set_await_hook(awaitHook, resumeHook, doneHook)
+        this.wasmoon_set_await_hook(awaitHook, resumeHook)
+    }
+
+    /**
+     * The run a call into Lua made now is inside of, if any. A run that was suspended ends with
+     * nothing of ours under it on the JS stack: its driver only hears of the end from a promise
+     * reaction, which comes after whatever the script queued on its way out, and until then
+     * {@link activeRun} still names it. So a run the resume hook installed is taken for running
+     * only while Lua has a call of its in progress.
+     */
+    public enclosingRun(): Thread | undefined {
+        const run = this.activeRun
+        if (run === undefined || run !== this.resumedRun || run.isClosed()) {
+            return run
+        }
+        // What coroutine.status goes by: a thread that yielded or failed says so, and one that
+        // returned has no frame left.
+        const L = run.address
+        if (this.lua_status(L) === LuaReturn.Ok && this.lua_getstack(L, 0, this.debugScratch) !== 0) {
+            return run
+        }
+        this.activeRun = undefined
+        this.resumedRun = undefined
+        this.stackCanSuspend = false
+        return undefined
+    }
+
+    /** Whether the globals table has no metatable, and so nothing an access to it could call. */
+    public hasPlainGlobals(L: LuaAddress): boolean {
+        this.lua_rawgeti(L, LUA_REGISTRYINDEX, LUA_RIDX_GLOBALS)
+        const plain = this.wasmoon_metatable_ptr(L, -1) === 0
+        this.lua_settop(L, -2)
+        return plain
     }
 
     /** Resolves any `lua_State*` to its Thread wrapper, avoiding wasm calls on the hot path. */
@@ -802,15 +816,6 @@ export default class LuaModule extends LuaBindings {
     /** Goes through the `__tostring` metamethod, which leaves the result on the stack. */
     public luaL_tolstring(L: LuaAddress, idx: number, len: number | null = null): string {
         return this.toLString(this.rawLuaLToLString, L, idx, len)
-    }
-
-    /**
-     * {@link luaL_tolstring} for a caller with no Lua call under it to catch what a `__tostring`
-     * raises: such a value reads as it would without the metamethod, `table: 0x...`. Leaves the
-     * result on the stack all the same.
-     */
-    public protectedToLString(L: LuaAddress, idx: number): string {
-        return this.toLString(this.rawProtectedToLString, L, idx, null)
     }
 
     public lua_tobytes(L: LuaAddress, idx: number): Uint8Array | undefined {
