@@ -27,24 +27,12 @@ end`
 
 const UPVALUE_INDEX = LUA_REGISTRYINDEX - 1
 
-function invokeWithStack(fn: FunctionType, self: unknown, thread: Thread, start: number, count: number): unknown {
-    switch (count) {
-        case 0:
-            return fn.call(self)
-        case 1:
-            return fn.call(self, thread.getValue(start))
-        case 2:
-            return fn.call(self, thread.getValue(start), thread.getValue(start + 1))
-        case 3:
-            return fn.call(self, thread.getValue(start), thread.getValue(start + 1), thread.getValue(start + 2))
-        default: {
-            const args = new Array<unknown>(count)
-            for (let i = 0; i < count; i++) {
-                args[i] = thread.getValue(start + i)
-            }
-            return fn.apply(self, args)
-        }
+function readStackArgs(thread: Thread, start: number, count: number): unknown[] {
+    const args = new Array<unknown>(count)
+    for (let i = 0; i < count; i++) {
+        args[i] = thread.getValue(start + i)
     }
+    return args
 }
 
 export class FunctionTypeExtension extends TypeExtension<FunctionType> {
@@ -111,7 +99,7 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
                 try {
                     let result: unknown
                     if (typeof reference === 'function') {
-                        result = invokeWithStack(reference as FunctionType, undefined, calledThread, 1, argsQuantity)
+                        result = (reference as FunctionType)(...readStackArgs(calledThread, 1, argsQuantity))
                     } else if (reference instanceof BoundMethod) {
                         const { self } = reference
                         let start = 1
@@ -125,7 +113,7 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
                                 start = 2
                             }
                         }
-                        result = invokeWithStack(reference.target, self, calledThread, start, argsQuantity - start + 1)
+                        result = reference.target.apply(self, readStackArgs(calledThread, start, argsQuantity - start + 1))
                     } else if (reference instanceof LuaMarshalled && reference.as === 'raw') {
                         const count = (reference.target as LuaRawFunction)(calledThread, argsQuantity) as unknown
                         if (count === SUSPEND) {
