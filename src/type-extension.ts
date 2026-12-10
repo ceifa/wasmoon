@@ -43,7 +43,6 @@ export default abstract class LuaTypeExtension<T> {
             throw new Error(`the name '${name}' is already taken in this state`)
         }
         names.add(name)
-        state.marshaller.track(this as LuaTypeExtension<unknown>)
 
         this.state = state
         this.name = name
@@ -60,21 +59,6 @@ export default abstract class LuaTypeExtension<T> {
             this.cacheReference = module.luaL_ref(address, LUA_REGISTRYINDEX)
         }
         return this.cacheReference
-    }
-
-    /**
-     * Releases what the extension owns outside Lua: function pointers it took from `addFunction`,
-     * and any JS side bookkeeping. Nothing, for an extension that has no more than
-     * {@link defineMetatable} gives it; one that owns more overrides this and calls `super.close()`.
-     *
-     * Called only from {@link LuaState.close}, and only after `lua_close` has already run every
-     * `__gc` handler and freed the state along with its registry and every thread anchored there.
-     * So the pointers are still valid here and the `__gc` handlers still needed them a moment ago,
-     * but nothing may touch the state itself -- unreffing a registry slot or calling into a thread
-     * at this point is a use after free.
-     */
-    public close(): void {
-        // The __gc handler belongs to the module, so there is nothing of the base's to release.
     }
 
     /**
@@ -150,20 +134,15 @@ export default abstract class LuaTypeExtension<T> {
         const module = thread.module
         const L = thread.address
         const cachedType = wrapClosure === undefined ? LuaType.Userdata : LuaType.Function
-
-        // The cache table stays at the bottom for the whole push, so the probe and the store
-        // below share the one registry fetch.
-        module.lua_rawgeti(L, LUA_REGISTRYINDEX, this.pushedValueCacheReference)
+        const cacheRef = this.pushedValueCacheReference
 
         const existingIndex = module.getRefIndex(referent)
         if (existingIndex !== undefined) {
-            if (module.lua_rawgeti(L, -1, existingIndex) === cachedType) {
-                // Drop the cache table, keeping the value.
-                module.lua_remove(L, -2)
+            if (module.wasmoon_push_cached(L, cacheRef, existingIndex, cachedType)) {
                 return
             }
-            // Pop the miss; the cache table stays for the store.
-            thread.pop(1)
+        } else {
+            module.wasmoon_rawgeti(L, LUA_REGISTRYINDEX, cacheRef)
         }
 
         const pointer = module.pushReferenceBox(L, referent)
@@ -187,7 +166,7 @@ export default abstract class LuaTypeExtension<T> {
         // from under it. Weak, so this never outlives the value: once Lua collects it the box goes
         // too, and its __gc releases the reference.
         module.lua_pushvalue(L, -1)
-        module.lua_rawseti(L, -3, pointer)
+        module.wasmoon_rawseti(L, -3, pointer)
         module.lua_remove(L, -2)
     }
 }

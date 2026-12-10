@@ -16,7 +16,29 @@ int wasmoon_isarray(lua_State *L, int idx) {
         }
         lua_pop(L, 1);
     }
-    return 1;
+    return (int)count;
+}
+
+/* Looks up a cached pushed value in a registry weak table. On hit leaves only the value on the
+ * stack and returns 1; on miss leaves the cache table on the stack for the caller to store into. */
+int wasmoon_push_cached(lua_State *L, int cacheRef, int index, int expectedType) {
+    lua_rawgeti(L, LUA_REGISTRYINDEX, cacheRef);
+    if (lua_rawgeti(L, -1, index) == expectedType) {
+        lua_remove(L, -2);
+        return 1;
+    }
+    lua_pop(L, 1);
+    return 0;
+}
+
+/* Returns the address of the value's metatable without leaving it on the stack, or NULL. */
+const void *wasmoon_metatable_ptr(lua_State *L, int idx) {
+    if (!lua_getmetatable(L, idx)) {
+        return NULL;
+    }
+    const void *ptr = lua_topointer(L, -1);
+    lua_pop(L, 1);
+    return ptr;
 }
 
 /*
