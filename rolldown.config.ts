@@ -13,11 +13,11 @@ export default defineConfig({
         // bundle leaves the Node only host one alone.
         dir: 'dist',
         entryFileNames: '[name].js',
-        // Named rather than hashed, so the `browser` field in package.json can point at the host
-        // one. Nothing else is split off, and a chunk that is not a glue fails the build here
+        // Named rather than hashed, so the `browser` field in package.json can point at the Node
+        // ones. Nothing else is split off, and a chunk that is not a glue fails the build here
         // rather than shipping under a glue's name.
         chunkFileNames: ({ facadeModuleId }) => {
-            const glue = /\/build\/(?:(host|none)\/)?glue\.js$/.exec(facadeModuleId ?? '')
+            const glue = /\/build\/(?:(memory-node|host|none)\/)?glue\.js$/.exec(facadeModuleId ?? '')
             if (!glue) {
                 throw new Error(`unexpected chunk for ${facadeModuleId}: only the glues are split off`)
             }
@@ -140,8 +140,8 @@ export default defineConfig({
                     trimmed++
                 }
                 // One for each glue chunk.
-                if (trimmed !== 3) {
-                    this.error(`expected to trim the glue out of 3 sourcemaps, trimmed ${trimmed}`)
+                if (trimmed !== 4) {
+                    this.error(`expected to trim the glue out of 4 sourcemaps, trimmed ${trimmed}`)
                 }
             },
         },
