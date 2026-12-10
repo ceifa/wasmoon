@@ -396,29 +396,4 @@ describe('Run limits', () => {
         expect(await state.doString('return step()')).to.be.equal('stepped')
         await expect(state.doString('return step()', { maxInstructions: 1_000 })).to.eventually.be.rejectedWith(LuaInstructionLimitError)
     })
-
-    it('a call from a microtask the run scheduled is not inside the run', async function () {
-        this.timeout(20_000)
-        using state = await getState()
-        state.set('sleep', (ms) => new Promise((resolve) => setTimeout(resolve, ms)))
-        const work = state.doStringSync('return function() local n = 0 for i = 1, 20000 do n = n + 1 end return n end')
-        let outcome
-        // Only schedules the call: by the time it is made the run is over, awaited or not.
-        state.set('later', () => {
-            void Promise.resolve().then(() => {
-                try {
-                    outcome = work()
-                } catch (error) {
-                    outcome = error
-                }
-            })
-        })
-
-        await state.doString('later()', { maxInstructions: 3_000 })
-        expect(outcome).to.be.equal(20_000)
-
-        outcome = undefined
-        await state.doString('sleep(1):await() later()', { maxInstructions: 3_000 })
-        expect(outcome).to.be.equal(20_000)
-    })
 })

@@ -1,5 +1,5 @@
 import { EventEmitter } from 'events'
-import { LuaError, LuaReturn, LuaThread, LuaType, copy, opaque, proxy } from '../dist/index.js'
+import { LuaError, LuaReturn, LuaThread, LuaType, copy, opaque, proxy, raw } from '../dist/index.js'
 import { expect } from 'chai'
 import { getState, getLua } from './utils.js'
 import { setTimeout } from 'node:timers/promises'
@@ -1494,6 +1494,42 @@ describe('State', () => {
         expect(state.doStringSync('return declared')).to.be.equal(8)
     })
 
+    it('a globals table is looked at when it is accessed, whenever it was given its metatable', async () => {
+        using state = await getState()
+        const strict = `setmetatable(_G, {
+            __index = function(_, name) error('undefined variable ' .. name, 2) end,
+            __newindex = function(_, name) error('undeclared variable ' .. name, 2) end,
+        })`
+        expect(state.get('print')).to.be.a('function')
+
+        // Given by the very value being set, while it is read on its way into Lua.
+        const value = copy({
+            get field() {
+                state.doStringSync(strict)
+                return 1
+            },
+        })
+        expect(() => state.set('fresh', value)).to.throw(LuaError, 'undeclared variable fresh')
+        expect(() => state.get('missing')).to.throw(LuaError, 'undefined variable missing')
+        expect(state.getTop()).to.be.equal(0)
+    })
+
+    it('a metatable given to the globals table from JS is one whose errors are caught too', async () => {
+        using state = await getState()
+        state.getGlobal('_G')
+        state.setMetatable(-1, {
+            // Raw, so that the globals table is not read into JS as the first argument.
+            __index: raw(() => {
+                throw new Error('no such global')
+            }),
+        })
+        state.pop()
+
+        expect(() => state.get('missing')).to.throw('no such global')
+        expect(state.get('print')).to.be.a('function')
+        expect(state.getTop()).to.be.equal(0)
+    })
+
     it('an error value whose __tostring raises is still reported as an error', async () => {
         using state = await getState()
         const failing = `error(setmetatable({}, { __tostring = function() error('no description') end }))`
@@ -1688,6 +1724,16 @@ describe('Marshalling', () => {
 
         expect(state.doStringSync('return pair.first == pair.second')).to.be.true
         expect(state.doStringSync('return pair.second.hello')).to.be.equal('world')
+    })
+
+    it('a copy with a metatable keeps it when the same object is referenced plainly first', async () => {
+        using state = await getState()
+        const plain = { a: 1 }
+
+        state.set('pair', copy({ first: plain, second: copy(plain, { metatable: { __index: { hello: 'world' } } }) }))
+
+        expect(state.doStringSync('return pair.first == pair.second')).to.be.true
+        expect(state.doStringSync('return pair.first.hello')).to.be.equal('world')
     })
 })
 

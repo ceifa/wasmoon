@@ -700,6 +700,12 @@ describe('defineClass', () => {
 
         expect(() => state.defineClass(Vector, { metamethods: { __gc: () => {} } })).to.throw('defineClass cannot replace __gc')
         expect(() => state.defineClass(Vector, { metamethods: { __len: Symbol('not a function') } })).to.throw('not supported by Lua')
+        const unreadable = {
+            [Symbol.iterator]() {
+                throw new Error('members cannot be read')
+            },
+        }
+        expect(() => state.defineClass(Vector, { members: unreadable })).to.throw('members cannot be read')
         expect(state.getTop()).to.be.equal(0)
 
         state.defineClass(Vector)
