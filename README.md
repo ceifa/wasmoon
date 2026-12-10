@@ -199,7 +199,7 @@ A `pcall` that catches an interrupt leaves the script up to a thousand instructi
 in; from the next interrupt on there is one for every instruction, so a loop of `pcall`s does not
 outlast the limit. The limits reach every coroutine created while a run had one, and none created
 by a run that had no limit at all: resumed later by a run that has, such a coroutine runs unchecked.
-Limits given to `createState` leave no run without.
+Limits given to `createState` cover every run that does not lift them.
 
 `createState({ memory: { max } })` caps what a state may allocate, and `state.memory.max` changes it.
 
