@@ -16,8 +16,8 @@ const execute = (command) => {
 }
 
 execute('git submodule update --init --recursive')
-// On the host rather than in the script below, which may run in a container: what it writes into
-// src/ would belong to that container's user.
+// On the host, not in the possibly containerized script below, or src/ files would belong to the
+// container's user.
 execute(`node "${resolve(rootdir, 'utils/create-bindings.js')}"`)
 
 if (isUnix) {
@@ -47,8 +47,7 @@ try {
 }
 
 const dockerVolume = `${rootdir}:/wasmoon`
-// Pinned to the version the workflows in .github/ install, so a local build makes the same glue CI
-// tests rather than whatever `latest` is today.
+// Pinned to the version the CI workflows install, so local builds match CI.
 const EMSDK_VERSION = '7.0.4'
 const command = `docker run --rm -v "${dockerVolume}" emscripten/emsdk:${EMSDK_VERSION} /wasmoon/utils/build-wasm.sh ${args.join(' ')}`
 

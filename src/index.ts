@@ -4,8 +4,6 @@ export type { default as LuaGarbageCollector } from './gc.js'
 export { default as LuaThread } from './thread.js'
 export { default as LuaMultiReturn } from './multireturn.js'
 export { copy, proxy, opaque, raw, LuaMarshalled, type LuaCopyOptions, type LuaMarshalMode, type LuaRawFunction } from './marshal.js'
-// Export the underlying bindings to allow users to just
-// use the bindings rather than the wrappers.
 export {
     default as LuaModule,
     type EmscriptenFS,
@@ -17,7 +15,7 @@ export {
 } from './module.js'
 export type { FunctionType } from './type-extensions/function.js'
 export type { TableType } from './type-extensions/table.js'
-// Named rather than `export *`, so the library bitmask helpers and the warn default stay internal.
+// Named rather than `export *` to keep the other helpers in types.ts internal.
 export {
     LuaError,
     LuaInterruptError,

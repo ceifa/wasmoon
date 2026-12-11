@@ -70,7 +70,6 @@ describe('Run limits', () => {
         await expect(state.doString(busyLoop)).to.eventually.be.rejectedWith(LuaInstructionLimitError)
         expect(() => state.doStringSync(busyLoop)).to.throw(LuaInstructionLimitError)
 
-        // A field of it changes the same way as the whole.
         state.limits.maxInstructions = undefined
         state.limits.timeout = 20
         await expect(state.doString(busyLoop)).to.eventually.be.rejectedWith(LuaTimeoutError)
@@ -119,7 +118,7 @@ describe('Run limits', () => {
         this.timeout(20_000)
         using state = await getState({ limits: { maxInstructions: 5_000 } })
 
-        // The budget is replaced, so the loop below fits. No timeout came from either side.
+        // The budget is replaced, so the loop fits; neither side sets a timeout.
         expect(await state.doString('local x = 0 for i = 1, 20000 do x = x + 1 end return x', { maxInstructions: 1_000_000 })).to.be.equal(
             20000,
         )
@@ -171,8 +170,8 @@ describe('Run limits', () => {
             using state = await getState({ limits: { timeout: 20 } })
             const fn = state.doStringSync(`return function() ${spin} end`)
 
-            // Lua leaves the debug hook disabled on a thread a hook raised an error out of, and
-            // calls reuse one thread: the second call used to run with no limit at all.
+            // Lua leaves the hook disabled on a thread a hook raised an error out of, and calls
+            // reuse one thread, so a second call could run with no limit at all.
             for (let call = 0; call < 3; call++) {
                 expect(() => fn(), `call ${call}`).to.throw(LuaTimeoutError)
             }
@@ -195,8 +194,8 @@ describe('Run limits', () => {
     describe('a run made from inside another', () => {
         const spin = 'while true do end'
 
-        // The run on the stack is a doString with limits of its own; the function below is what
-        // Lua hands to JS, which calls it back synchronously on another thread.
+        // A doString with limits of its own; `each` calls the Lua function back synchronously, on
+        // another thread.
         const callBack = (state, options, script = `each(function() ${spin} end)`) => {
             state.set('each', (fn) => fn())
             return state.doString(script, options)
@@ -365,9 +364,8 @@ describe('Run limits', () => {
         this.timeout(20_000)
         using state = await getState({ objects: 'copy' })
 
-        // The budget is spent inside the pcall, so the interrupt is raised and swallowed there. The
-        // hook re-raises within another hookCount instructions, which is room enough for the error
-        // below and nothing much else.
+        // The interrupt is swallowed by the pcall; the hook re-raises within another hookCount
+        // instructions, room enough for the error below and little else.
         const failure = state.doString(
             `pcall(function () ${busyLoop} end)
              error('raised after the interrupt was caught')`,
@@ -414,8 +412,8 @@ describe('Run limits', () => {
     it('a loop of pcalls does not outlast the limit', async function () {
         this.timeout(20_000)
         using state = await getState()
-        // Each interrupt is caught, and so is the next one. From the second on there is one for
-        // every instruction, the loop's own included.
+        // Every interrupt is caught; from the second on there is one per instruction, the loop's own
+        // included.
         const swallowing = 'while true do pcall(function() while true do end end) end'
 
         expect(() => state.doStringSync(swallowing, { maxInstructions: 5_000 })).to.throw(LuaInstructionLimitError)

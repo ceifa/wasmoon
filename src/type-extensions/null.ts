@@ -15,12 +15,10 @@ class NullTypeExtension extends TypeExtension<null> {
             __eq: (self: unknown, other: unknown) => self === other,
         })
 
-        // A box like any other, around an object nothing else ever holds, is what makes the sentinel
-        // unique: it carries the metatable above, so it reads back as null.
+        // A box around an object nothing else holds makes the sentinel unique, and it reads back as null.
         this.pushReference(state, {})
 
-        // Lua code is free to reassign the `null` global, so marshalling anchors the sentinel in
-        // the registry instead of looking it up by name.
+        // Anchored in the registry because Lua code may reassign the `null` global.
         state.module.lua_pushvalue(state.address, -1)
         this.nullReference = state.module.luaL_ref(state.address, LUA_REGISTRYINDEX)
 

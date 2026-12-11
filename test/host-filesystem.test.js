@@ -6,9 +6,8 @@ import { LuaRuntime } from '../dist/index.js'
 import { luaPath, readFileFromLua, useTempDirs } from './utils.js'
 
 describe('Host filesystem', () => {
-    // fs: 'host' has no working directory of its own -- chdir moves the Node process, so a test that
-    // moves into a temp directory has to come back. Registered before useTempDirs so it runs before
-    // the directory the process may be sitting in is removed.
+    // fs: 'host' chdir moves the Node process itself. Registered before useTempDirs so the process
+    // leaves a temp directory before it is removed.
     const originalCwd = process.cwd()
     afterEach(() => process.chdir(originalCwd))
 
@@ -25,7 +24,6 @@ describe('Host filesystem', () => {
 
     afterEach(() => lua.close())
 
-    /** Absolute host path of `name` inside the temp directory, as a Lua string literal. */
     const at = (...name) => luaPath(join(tempDir, ...name))
 
     it('read a host file should succeed', () => {
@@ -168,8 +166,7 @@ describe('Host filesystem', () => {
     })
 
     it('read through a host symlink should succeed', () => {
-        // A mirror of the host namespace resolves an absolute symlink target against itself rather
-        // than against the host, so this only works when the filesystem really is the host's.
+        // A mirror of the host namespace would resolve an absolute target against itself, not the host.
         writeFileSync(join(tempDir, 'target.txt'), 'behind the link')
         symlinkSync(join(tempDir, 'target.txt'), join(tempDir, 'absolute.link'))
         symlinkSync('target.txt', join(tempDir, 'relative.link'))
@@ -210,10 +207,8 @@ describe('Host filesystem', () => {
 
         lua.chdir(tempDir)
 
-        // realpath, because the temp directory sits behind a symlink on macOS and the working
-        // directory is always the resolved one.
+        // realpath: on macOS the temp directory sits behind a symlink.
         expect(lua.cwd()).to.be.equal(realpathSync(tempDir))
-        // chdir moved the process, so Node agrees on where "here" is.
         expect(process.cwd()).to.be.equal(realpathSync(tempDir))
         expect(await state.doFile('relative.lua')).to.be.equal('from cwd')
     })
@@ -336,12 +331,7 @@ describe('Host filesystem', () => {
     describe('in a process of its own', () => {
         const ENTRY = new URL('../dist/index.js', import.meta.url).href
 
-        /**
-         * Runs `script`, a module that finds `state` and `lua` ready, in a Node process of its own
-         * with pipes for stdio, and resolves to what it wrote once it has exited. `input` is
-         * written to its stdin a piece at a time, and `readAfter` holds back the reading of its
-         * stdout, which is what fills the pipe.
-         */
+        // `input` is fed to stdin a piece at a time; `readAfter` delays reading stdout so the pipe fills.
         const runScript = (script, { input, readAfter = 0 } = {}) =>
             new Promise((resolve, reject) => {
                 const source = `
@@ -439,7 +429,7 @@ describe('Host filesystem', () => {
         if (!existsSync('/dev/full')) {
             this.skip()
         }
-        // A runtime of its own: the file stays unwritable for as long as it is open.
+        // A runtime of its own, since the file stays unwritable for as long as it is open.
         const full = await LuaRuntime.load({ fs: 'host' })
         using other = full.createState()
         other.doStringSync(`file = assert(io.open("/dev/full", "w")) file:write("lost")`)

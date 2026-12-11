@@ -7,16 +7,10 @@
  * ```
  */
 export default class MultiReturn<T = any> extends Array<T> {
-    /**
-     * Nominal marker. Whether a returned array becomes several Lua values or one Lua table is
-     * decided by `instanceof`, so the type has to be distinguishable from a plain array too. It is
-     * declared rather than assigned, so nothing is added to the instance at runtime.
-     */
+    // Nominal marker: a plain array is pushed as one table, so the type must not accept one.
+    // Declared, so nothing is added to instances.
     declare protected readonly multiReturn: undefined
 
-    /**
-     * Only the type differs from the inherited `Array.of`, which already constructs through `this`
-     * and so already returns a MultiReturn.
-     */
+    // Retyped only: the inherited `Array.of` already constructs through `this`.
     declare public static of: <T>(...items: T[]) => MultiReturn<T>
 }

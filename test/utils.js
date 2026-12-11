@@ -15,7 +15,6 @@ export const getState = async (config = {}) => {
     })
 }
 
-// Used to make the event loop cycle
 export const tick = () => {
     return new Promise((resolve) => setImmediate(resolve))
 }
@@ -23,10 +22,6 @@ export const tick = () => {
 /** Windows paths cannot go into a Lua string literal as they are. */
 export const luaPath = (path) => path.replace(/\\/g, '/')
 
-/**
- * Hands out temporary directories and removes every one of them afterwards, so a test that needs a
- * second or third one does not have to carry its own try/finally.
- */
 export const useTempDirs = (prefix) => {
     const created = []
     const createTempDir = () => {
@@ -44,10 +39,7 @@ export const useTempDirs = (prefix) => {
     return createTempDir
 }
 
-/**
- * Reads a file from inside Lua. The sentinel distinguishes "empty" from "not reachable at all",
- * which a bare read cannot.
- */
+/** "BLOCKED" tells a file Lua cannot open apart from an empty one. */
 export const readFileFromLua = (state, path) => {
     return state.doStringSync(`
         local f = io.open("${luaPath(path)}", "r")

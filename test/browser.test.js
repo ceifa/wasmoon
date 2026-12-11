@@ -95,7 +95,6 @@ describe('Browser environment', () => {
         server?.close()
     })
 
-    /** Every URL the page asked for, so a test can tell where the wasm was fetched from. */
     let requested = []
 
     async function openPage() {
@@ -295,7 +294,7 @@ describe('Browser environment', () => {
 
     it('yielding at the top level in browser should succeed', async function () {
         this.timeout(30_000)
-        // Browsers have no setImmediate, which the yield path used to depend on.
+        // Browsers have no setImmediate, so the yield path must not depend on it.
         const result = await runInBrowser(`
             const lua = await LuaRuntime.load({ wasmFile })
             const state = lua.createState()
@@ -305,7 +304,7 @@ describe('Browser environment', () => {
     })
 
     describe('wasmoon/web', () => {
-        /** Opens `body` under the web entry, with each of `files` served after its delay in ms. */
+        // `files` maps a name to [code, delay in ms].
         async function openWebPage(body, files = {}) {
             const page = await context.newPage()
             const errors = []
@@ -466,11 +465,8 @@ document.body:appendChild(document:createElement("div")):appendChild(inserted)
             }
         })
 
-        /**
-         * Opens a self contained page from `file:`, where the only wasm to be had is the CDN's, and
-         * runs `code` on it. The CDN is served locally, to keep the suite offline and because the
-         * published wasm belongs to another version.
-         */
+        // From `file:` the only wasm to be had is the CDN's. The CDN is served locally, to keep the
+        // suite offline and because the published wasm belongs to another version.
         async function loadFromCdn(cdnWasm, code) {
             const { htmlFile, cleanup } = await writeInlinedPage()
             const page = await context.newPage()
@@ -516,8 +512,8 @@ document.body:appendChild(document:createElement("div")):appendChild(inserted)
 
         it('refuses a CDN wasm that is not byte for byte the one this build ships', async function () {
             this.timeout(60_000)
-            // Still a valid module, with an empty custom section appended, so only the integrity
-            // check can tell it apart: what a CDN serves for a version published from other sources.
+            // Still a valid module (an empty custom section appended), so only the integrity check
+            // can tell it apart, as with a version published from other sources.
             const wasm = await readFile(join(DIST_DIR, 'glue.wasm'))
             const { result, cdnRequests } = await loadFromCdn(
                 Buffer.concat([wasm, Buffer.from([0x00, 0x02, 0x01, 0x78])]),
@@ -531,12 +527,8 @@ document.body:appendChild(document:createElement("div")):appendChild(inserted)
     })
 })
 
-/**
- * A single self contained HTML file, the only shape that works from `file:`: Chromium refuses to
- * load an ES module over that protocol, so the bundle is inlined. Rebundled into one chunk first,
- * glues included, the way a consumer's bundler builds such a page; its exported bindings are then
- * in scope of the inline module.
- */
+// Chromium refuses ES modules over `file:`, so the bundle is rebundled into one chunk, glues
+// included, and inlined, as a consumer's bundler would build such a page.
 async function writeInlinedPage() {
     const tempDir = await mkdtemp(join(tmpdir(), 'wasmoon-file-'))
     const build = await rolldown({ input: join(DIST_DIR, 'index.js'), platform: 'browser' })
@@ -559,10 +551,8 @@ window.__ready = true
     return { htmlFile, cleanup: () => rm(tempDir, { recursive: true, force: true }) }
 }
 
-/**
- * The bundle's own name for one of its exports. Inlined into a page it cannot be imported from, and
- * its top level names are minified, so the export clause is the only way to get hold of a binding.
- */
+// An inlined bundle cannot be imported from and its names are minified, so the export clause is
+// the only way to find a binding.
 function exportedBinding(bundle, exported) {
     const clause = /export\s*\{([^}]*)\}/.exec(bundle)
     if (!clause) {

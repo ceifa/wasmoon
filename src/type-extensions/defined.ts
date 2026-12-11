@@ -3,7 +3,6 @@ import type Thread from '../thread.js'
 import TypeExtension from '../type-extension.js'
 import { type LuaGetCache, type LuaPushCache, LuaType, type LuaTypeDefinition } from '../types.js'
 
-/** A type defined through `LuaState.defineType`. */
 export default class DefinedTypeExtension<T = unknown> extends TypeExtension<T> {
     private readonly match: (value: unknown) => boolean
     private readonly toLua: ((value: T) => unknown) | undefined
@@ -32,12 +31,12 @@ export default class DefinedTypeExtension<T = unknown> extends TypeExtension<T> 
         }
     }
 
-    /** Whether Lua tables whose metatable is merely named after this type are read through it. */
+    /** Whether a Lua table whose metatable merely carries this type's `__name` is read through it. */
     public get readsByName(): boolean {
         return this.fromLua !== undefined
     }
 
-    /** False when the value is not of this type, which leaves it to whatever is consulted next. */
+    /** False leaves the value to whatever is consulted next. */
     public push(thread: Thread, value: unknown, cache?: LuaPushCache): boolean {
         if (!this.match(value)) {
             return false

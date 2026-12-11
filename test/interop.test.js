@@ -96,14 +96,13 @@ describe('Function identity', () => {
     it('an asynchronous function declares the parameters of the function it runs', async () => {
         using state = await getState()
 
-        // Lua's async(fn), which Express has to tell an error handler from a middleware by.
+        // Express tells an error handler from a middleware by its length.
         const handler = state.doStringSync('return async(function(err, req, res, next) return next end)')
         expect(handler).to.have.length(4)
         expect(await handler(1, 2, 3, 4)).to.be.equal(4)
         expect(state.doStringSync('return async(function(a, ...) end)')).to.have.length(1)
         expect(state.doStringSync('return async(function(...) end)')).to.have.length(0)
 
-        // And state.async(fn), from JS.
         expect(state.async(state.doStringSync('return function(req, res, next) end'))).to.have.length(3)
         expect(state.async(state.doStringSync('return function(...) end'))).to.have.length(0)
     })
@@ -116,7 +115,7 @@ describe('Function identity', () => {
         expect(await count(2)).to.be.equal(12)
         expect(await count(2, 20)).to.be.equal(22)
         expect(await count(2, 20, 'x', 'y', 'z')).to.be.equal(322)
-        // Past what a wrapper declares for itself, the function is still called with all of them.
+        // More parameters than a wrapper declares are still all passed through.
         const many = Array.from({ length: 150 }, (_, index) => `p${index + 1}`).join(', ')
         const last = state.doStringSync(`return async(function(${many}) return p150 end)`)
         expect(await last(...Array.from({ length: 150 }, (_, index) => index + 1))).to.be.equal(150)
@@ -224,16 +223,14 @@ describe('Proxied methods', () => {
         expect(await state.doString('return select(2, pcall(target.count, target))')).to.be.equal(0)
         expect(await state.doString('local count = target.count return count(target)')).to.be.equal(0)
 
-        // So an object is passed to its own method with a colon.
+        // Hence an object is passed to its own method with a colon.
         await state.doString('set:add(set)')
         expect(set.has(set)).to.be.true
         expect(await state.doString('return set:has(set)')).to.be.true
     })
 
-    // Lua tells a method call from a field access only where it compiles one with OP_SELF, which
-    // takes the name from the first 256 constants of the function and as a short string. Past
-    // either limit `object:name()` is the same instructions as `object.name(object)`, so going by
-    // how the call was written would hand these the receiver as an argument.
+    // OP_SELF only takes a short-string name from the first 256 constants. Past either limit
+    // `object:name()` compiles like `object.name(object)`, so it cannot be told apart by bytecode.
     it('a method call is one wherever in a function it is, and whatever its name', async () => {
         using state = await getState()
         const named = { ...target, aMethodWithANameTooLongToBeAShortStringInLua: (...args) => args.length }
@@ -283,7 +280,7 @@ describe('Typed arrays', () => {
         for (const view of [runInNewContext('new DataView(new ArrayBuffer(1))'), runInNewContext('new Uint8Array([7, 8])')]) {
             view.label = 'view'
             state.set('view', view)
-            // Counted by a loop that gives up, which pairs over a sequence with no length never did.
+            // The loop gives up, so a pairs that never ends fails instead of hanging.
             const seen = await state.doString(`
                 local keys = 0
                 for _ in pairs(view) do
@@ -335,7 +332,7 @@ describe('Nested calls', () => {
         expect(ok).to.be.false
         expect(String(message)).to.include('C stack overflow')
 
-        // The state is as good as before: a collection is what found the damage when there was some.
+        // A collection is what exposed the memory damage when there was some.
         expect(await state.doString('collectgarbage() collectgarbage() return 1 + 1')).to.be.equal(2)
         expect(await walk(150)).to.be.eql([true])
     })

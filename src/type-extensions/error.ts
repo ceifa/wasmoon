@@ -5,12 +5,12 @@ import TypeExtension from '../type-extension.js'
 import { LUA_REGISTRYINDEX, LuaError } from '../types.js'
 
 /**
- * The errors raised with a table, in whichever state: what tells the object such a table was read
- * into from one that JS threw itself, which goes back into Lua the way any object does.
+ * Errors raised with a table, in any state: tells the object that table was read into from one JS
+ * threw itself, which goes back into Lua the way any object does.
  */
 const raisedWithTable = new WeakSet<LuaError>()
 
-/** An object or array as a table read into JS is one, which is what copying it back makes of it again. */
+/** What a Lua table reads into JS as, and so what copying back makes a table again. */
 const isPlainData = (value: unknown): value is object => {
     if (typeof value !== 'object' || value === null) {
         return false
@@ -20,16 +20,13 @@ const isPlainData = (value: unknown): value is object => {
 }
 
 /**
- * A JS `Error` in Lua: a read-only userdata that renders as its message and exposes `message`,
- * `name`, `stack` and whatever the error carries as own properties (`code`, `cause`, ...).
- * Nothing inherited is reachable, so an error thrown into a state that copies its objects does not
- * hand Lua a way back into JS.
+ * Only `message`, `name`, `stack` and own properties are reachable: nothing inherited, so an error
+ * thrown into a state that copies its objects does not hand Lua a way back into JS.
  */
 class ErrorTypeExtension extends TypeExtension<Error> {
     /**
-     * The registry reference of what each {@link LuaError} was raised with, for the values that
-     * reading into JS takes the identity from: a table, most of all, which arrives as a copy
-     * without its metatable. Held for as long as the error is, and released after it.
+     * What each {@link LuaError} was raised with, for values whose identity reading into JS loses
+     * (above all a table, which arrives as a copy without its metatable). Released after the error.
      */
     private readonly raised = new WeakMap<LuaError, number>()
     private readonly raisedRegistry = new FinalizationRegistry((reference: number) => {
@@ -56,13 +53,11 @@ class ErrorTypeExtension extends TypeExtension<Error> {
                             : undefined
                 }
             },
-            // The message rather than toString to avoid the Error: prefix being
-            // added. This fits better with Lua errors.
+            // Not toString, whose `Error: ` prefix Lua errors do not have.
             __tostring: (error: Error) => error.message,
         }))
 
         if (injectObject) {
-            // Lastly create a static Error constructor.
             state.set(
                 'Error',
                 copy({
@@ -78,7 +73,6 @@ class ErrorTypeExtension extends TypeExtension<Error> {
         }
     }
 
-    /** Hands `error` the registry reference of the value it was raised with, to release once it is gone. */
     public keepRaised(error: LuaError, reference: number, isTable: boolean): void {
         this.raised.set(error, reference)
         this.raisedRegistry.register(error, reference)
@@ -94,11 +88,9 @@ class ErrorTypeExtension extends TypeExtension<Error> {
     }
 
     /**
-     * A {@link LuaError} is what an error raised in Lua crosses JS in, and back in Lua it is what
-     * was raised rather than the envelope, whichever way it gets there: raised again, or handed to
-     * an error handler as an argument. The very table when it was raised in this state, the JS
-     * error a function threw, the message. False when there is nothing to give back, a nil or a
-     * value with no JS representation raised somewhere else.
+     * Back in Lua a {@link LuaError} is the value that was raised, not the envelope, whether raised
+     * again or passed as an argument. False when there is nothing to give back: a nil, or a value
+     * with no JS representation raised in another state.
      */
     private pushRaised(thread: Thread, error: LuaError): boolean {
         const reference = this.raised.get(error)

@@ -25,8 +25,7 @@ jobs:
               with:
                   node-version: ${{ matrix.node-version }}
                   cache: npm
-            # The lua submodule follows release tags, never a commit in between them. Asked of the
-            # remote rather than the checkout, which fetches the submodule without its tags.
+            # Tags are asked of the remote because the checkout fetches the submodule without them.
             - name: Check the lua submodule is on a release tag
               run: |
                   commit=$(git -C lua rev-parse HEAD)
@@ -39,8 +38,7 @@ jobs:
             - run: npm ci
             - run: npm run lint:nofix
             - run: npm run build:wasm
-            # build:wasm regenerates the bindings from the Lua headers, so a difference here means the
-            # committed file was edited by hand or left behind by a change to the generator.
+            # build:wasm regenerates the bindings; a diff means the committed file is stale or hand-edited.
             - run: git diff --exit-code src/bindings.gen.ts
             - run: npm run build
             - run: npx playwright install --with-deps chromium

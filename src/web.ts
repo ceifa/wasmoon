@@ -11,7 +11,7 @@ export const state = runtime.createState({ inject: true })
 state.set('js', { global: globalThis })
 state.doStringSync('package.loaded.js = js')
 
-// Parameters and case aside, the two types fengari-web runs.
+// The two types fengari-web runs, ignoring parameters and case.
 const LUA_TYPE = /^\s*(?:application|text)\/lua\s*(?:;|$)/i
 
 const started = new WeakSet<HTMLScriptElement>()
@@ -26,8 +26,8 @@ function start(script: HTMLScriptElement): void {
     started.add(script)
 
     const source = script.src ? fetchSource(script) : Promise.resolve(script.text)
-    // As on a classic script, only a src one marked async may run out of order. The attribute
-    // rather than the property, which a browser leaves true on a parsed script it does not run.
+    // As with classic scripts, only an async src script may run out of order. The attribute, since
+    // browsers leave the property true on parsed scripts they do not run.
     const ordered = !(script.src && script.hasAttribute('async'))
     const ready = ordered ? Promise.allSettled([source, previous]).then(() => source) : source
     if (ordered) {

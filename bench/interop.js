@@ -2,8 +2,7 @@ import { LuaRuntime } from '../dist/index.js'
 import assert from 'node:assert/strict'
 import { isMainModule, parseBenchOptions, runBenchmarks } from './utils.js'
 
-// Every bench here keeps its Lua work trivial so the timings are dominated by the JS side of the
-// boundary: pushValue/getValue, the type extension lookup and the ccall wrappers around the C API.
+// The Lua work is kept trivial so the timings measure the JS side of the boundary.
 const CALL_COUNT = 20000
 const TABLE_SIZE = 2000
 
@@ -29,8 +28,8 @@ function createGlobalRoundTripBenchmark(lua) {
     })
 }
 
-// Both directions switch between an inline copy and the built in codecs by length, so the sizes
-// on either side of those thresholds are measured rather than one arbitrary string.
+// Both directions switch between an inline copy and the built-in codecs by length, so sizes on
+// either side of those thresholds are measured.
 function createStringRoundTripBenchmark(lua, length) {
     const value = 'abcdefghij'.repeat(Math.ceil(length / 10)).slice(0, length)
     return withState(lua, {}, (state) => {
@@ -115,8 +114,7 @@ function createProxyAccessBenchmark(lua) {
     })
 }
 
-// `obj:method()` reads the method through the proxy and calls it, the hot path of DOM-style code.
-// Hoisted, only the call is left.
+// `obj:method()` through a proxy is the hot path of DOM-style code; hoisted times only the call.
 function createProxyMethodCallBenchmark(lua, hoisted) {
     const data = {
         add(a, b) {

@@ -1,6 +1,5 @@
-// Turns the Lua headers into the two lists that have to agree with them: the bindings class
-// LuaModule extends, and the functions emcc keeps in the wasm. Run by `npm run build:wasm`, and on
-// its own (`node utils/create-bindings.js`) after moving the lua submodule.
+// Generates src/bindings.gen.ts and emcc's export list from the Lua headers. Run by
+// `npm run build:wasm`, or on its own after updating the lua submodule.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
@@ -13,7 +12,7 @@ const EXPORTS_FILE = 'build/exported-functions.json'
 const SKIPPED = [
     // Takes an array of strings.
     'luaL_checkoption',
-    // New in Lua 5.5 and not exposed so far. Removing a name from here is all it takes.
+    // New in Lua 5.5 and not exposed yet.
     'luaL_alloc',
     'luaL_makeseed',
     'lua_numbertocstring',
@@ -47,7 +46,6 @@ const RETURNS_STATUS = [
     'lua_status',
 ]
 
-// Where the type a declaration maps to is not the one the binding takes.
 const OVERRIDES = {
     // The buffer and the chunk name can also be pointers, and neither is a name worth caching.
     luaL_loadbufferx: { params: { buff: 'string | number | null', name: 'string | number | null' }, signature: 'nnSnSs' },
@@ -93,7 +91,6 @@ function parseSymbol(symbol) {
     return { type: words.join(''), name }
 }
 
-/** Every function a header declares with LUA_API, LUALIB_API or LUAMOD_API. */
 function parseHeader(file) {
     const statements = readFileSync(resolve(rootdir, 'lua', file), 'utf8')
         .replace(/\/\*[\s\S]*?\*\//g, '')
@@ -120,7 +117,7 @@ function parseHeader(file) {
     return functions
 }
 
-/** The functions src/native/wasmoon.c defines for the JS side, all of which are exported. */
+// Every non-static function of src/native/wasmoon.c is exported.
 function parseNativeExports() {
     const source = readFileSync(resolve(rootdir, 'src/native/wasmoon.c'), 'utf8')
     return [...source.matchAll(/^(?!static\b)\w[\w \t*]*?\b(wasmoon_\w+)\s*\(/gm)].map((match) => match[1])

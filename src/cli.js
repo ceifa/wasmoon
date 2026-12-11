@@ -1,20 +1,16 @@
 #!/usr/bin/env node
-// Built into dist/ next to the library, which it reaches by the package's own name so the entry
-// point is whatever package.json exports rather than a path fixed here.
+// Imported by package name so the entry point is whatever package.json exports.
 import { LuaRuntime, LuaReturn, LuaType, LUA_MULTRET, LuaError } from 'wasmoon'
 import pkg from '../package.json' with { type: 'json' }
 import fs from 'node:fs'
 import readline from 'node:readline'
 
-// Prefixes diagnostics, the way the standalone interpreter prefixes them with its own argv[0].
 const PROGNAME = 'wasmoon'
 
-/** An argument the interpreter could not make sense of, which is reported with the usage text. */
 class UsageError extends Error {}
 
 function printUsage() {
-    // Diagnostics go to stderr, as they do in the reference implementation, so a caller piping the
-    // interpreter's output never has to filter them out.
+    // stderr, as in lua.c, so piped output carries no diagnostics.
     console.error(
         `
 usage: ${PROGNAME} [options] [script [args]]
@@ -32,17 +28,13 @@ Available options are:
     )
 }
 
-/**
- * @param argv the interpreter name followed by its arguments, mirroring the reference
- * interpreter's argv so `arg` can be built with the same offsets.
- */
 function parseArgs(argv) {
-    // -e, -l and -W all run in the order they were given, so they share one list.
+    // -e, -l and -W run in command-line order, so they share one list.
     const actions = []
     let forceInteractive = false
     let showVersion = false
     let ignoreEnv = false
-    // Index into argv of the script name, or 0 for no script, as in the reference implementation.
+    // 0 means no script, as in lua.c.
     let scriptIndex = 0
     // A '-' script means stdin, unless it came after '--', which makes it an ordinary file name.
     let scriptIsStdin = false
@@ -62,7 +54,6 @@ function parseArgs(argv) {
         }
 
         if (arg === '--') {
-            // Whatever follows is the script, even when it looks like an option.
             scriptIndex = i + 1 < argv.length ? i + 1 : 0
             break
         }
@@ -96,13 +87,9 @@ function parseArgs(argv) {
     return { argv, actions, forceInteractive, showVersion, ignoreEnv, scriptIndex, scriptIsStdin }
 }
 
-// os.exit unwinds by throwing rather than returning, so its status has to be picked back up here.
+// os.exit unwinds by throwing an ExitStatus instead of returning.
 const isExitStatus = (err) => Boolean(err) && err.name === 'ExitStatus' && typeof err.status === 'number'
 
-/**
- * Reports the way the reference implementation does: the message goes to stderr behind the program
- * name, and the interpreter stops with a failing status.
- */
 function reportError(err) {
     if (err instanceof UsageError) {
         console.error(err.message)
@@ -116,43 +103,34 @@ function reportError(err) {
     }
 }
 
-/**
- * Reads lines from the terminal for Lua's own io.read, which cannot share process.stdin with the
- * REPL: an open readline interface holds it in flowing mode and would steal the bytes io.read is
- * after. Owns the interface too, so the two take turns rather than listening at once.
- */
+// io.read cannot share process.stdin with the REPL: readline keeps it in flowing mode and would
+// steal io.read's bytes. So io.read reads /dev/tty, and readline is paused while it does.
 function createTerminalInput() {
-    // When running interactively, process.stdin is used by readline.
-    // To allow Lua’s io.read to work (even in interactive mode), we open
-    // a separate file descriptor to the terminal (e.g. '/dev/tty' on Unix).
     let inputFD = 0
     if (process.stdin.isTTY) {
         try {
             inputFD = fs.openSync('/dev/tty', 'r')
         } catch {
-            // If opening /dev/tty fails (or on non-Unix systems), fallback to fd 0.
             inputFD = 0
         }
     }
 
-    // Created only for the REPL: an open interface also keeps the process alive after a script is done.
+    // Only created for the REPL: an open interface keeps the process alive.
     let rl = null
 
-    // Bytes read past the end of a line: a single read can return more than one line, and dropping
-    // the remainder would lose input.
+    // Kept across calls: one read can return more than one line.
     const inputChunk = Buffer.alloc(1024)
     let pendingLength = 0
     let pendingOffset = 0
     // Set when a line ended on CR, so the LF of a CRLF pair doesn't start an empty line.
     let skipLineFeed = false
 
-    // Reading ahead in raw mode would strand whatever the user typed past the end of the line in here,
-    // where the REPL (which reads process.stdin) can never see it.
+    // One byte at a time in raw mode: reading ahead would strand typed input where the REPL can't see it.
     const refillInputChunk = (isRaw) => {
         try {
             pendingLength = fs.readSync(inputFD, inputChunk, 0, isRaw ? 1 : inputChunk.length)
         } catch (err) {
-            // Both mean "nothing more right now", which for a blocking read is the end of the input.
+            // For a blocking read, both mean end of input.
             if (err.code !== 'EOF' && err.code !== 'EAGAIN') {
                 throw err
             }
@@ -168,8 +146,7 @@ function createTerminalInput() {
                 rl.pause()
             }
 
-            // Raw mode is what the REPL puts the terminal in, and it comes with no echo and no
-            // line editing, so both have to be done by hand. Any other input already has them.
+            // The REPL leaves the terminal in raw mode, so echo and line editing are done by hand.
             const isRaw = process.stdin.isRaw === true
             const line = []
             let terminated = false
@@ -192,8 +169,7 @@ function createTerminalInput() {
                     skipLineFeed = charcode === 13
                     terminated = true
                 } else if (isRaw && (charcode === 127 || charcode === 8)) {
-                    // Erase a whole character rather than a single byte, or a multi byte one would
-                    // be left as an invalid sequence.
+                    // Erase a whole UTF-8 character, continuation bytes included.
                     while (line.length > 0 && (line[line.length - 1] & 0xc0) === 0x80) {
                         line.pop()
                     }
@@ -207,8 +183,7 @@ function createTerminalInput() {
                         process.stdout.write('\n')
                     } else {
                         const echo = Buffer.from(line).toString('utf8')
-                        // A character whose remaining bytes are still on their way would flash as a
-                        // replacement character, so leave it for the next redraw.
+                        // A character still missing bytes would flash as U+FFFD.
                         if (!echo.endsWith('�')) {
                             process.stdout.write(`\x1b[2K\x1b[0G${echo}`)
                         }
@@ -217,12 +192,10 @@ function createTerminalInput() {
             }
 
             const content = Buffer.from(line).toString('utf8')
-            // Lua looks for the line break to know the line is complete, and reading raw mode
-            // input stripped it. Adding one at the end of the input would invent a line that
-            // isn't there.
+            // Lua needs the line break to see a complete line; adding one at EOF would invent a line.
             return terminated ? `${content}\n` : content
         } catch (err) {
-            // the error will not be thrown to the top, its better to log it
+            // Thrown from here, the error would never reach the top.
             console.error(err)
             return ''
         } finally {
@@ -247,7 +220,7 @@ function createTerminalInput() {
 }
 
 async function repl(lua, state, terminal) {
-    // Bypass result verification for interactive mode
+    // Raw load, so a parse error returns false instead of throwing.
     const loadcode = (code) => {
         state.setTop(0)
         return lua.module.luaL_loadstring(state.address, code) === LuaReturn.Ok
@@ -262,10 +235,9 @@ async function repl(lua, state, terminal) {
         rl.prompt()
 
         for await (const line of rl) {
-            // try to load (compile) it first as an expression (return <line>) and second as a statement
+            // As in lua.c: try it as an expression first, then as a statement.
             const loaded = loadcode(`return ${line}`) || loadcode(line)
             if (!loaded) {
-                // Failed to parse
                 const err = state.getValue(-1, LuaType.String)
                 console.log(err)
                 rl.prompt()
@@ -289,18 +261,14 @@ async function repl(lua, state, terminal) {
             rl.prompt()
         }
     } finally {
-        // os.exit inside the REPL leaves the interface holding stdin open, which would keep the
-        // process alive long after the code it was running asked to end it.
+        // After os.exit the interface would otherwise hold stdin open and keep the process alive.
         rl.close()
         process.stdin.pause()
     }
 }
 
-/**
- * Builds the global 'arg' the way 'createargtable' does, aligned on the script name so it sits at
- * index 0, the arguments meant for it at positive indices and everything that came before it at
- * negative ones. Filled through the raw bindings because no JS value maps to those indices.
- */
+// As lua.c's createargtable: script name at 0, its arguments above, the interpreter and options at
+// negative indices. Raw API because no JS value maps to those indices.
 function setArgTable(state, argv, scriptIndex) {
     const { module, address } = state
 
@@ -312,10 +280,7 @@ function setArgTable(state, argv, scriptIndex) {
     module.lua_setglobal(address, 'arg')
 }
 
-/**
- * Runs `globname = require(modname)` for a '-l' option, entirely inside Lua so the global ends up
- * holding the very table 'package.loaded' has rather than a copy of it.
- */
+// Kept inside Lua so the global holds the table package.loaded has, not a copy.
 function doLibrary(state, spec) {
     const { module, address } = state
     const separator = spec.indexOf('=')
@@ -333,15 +298,14 @@ async function run({ argv, actions, forceInteractive, showVersion, ignoreEnv, sc
 
     const lua = await LuaRuntime.load({
         env: ignoreEnv ? undefined : process.env,
-        // An interpreter is expected to see the files the shell that started it sees.
+        // An interpreter is expected to see the shell's files.
         fs: 'host',
         stdin: terminal.readLine,
     })
 
     const state = lua.createState()
 
-    // Unlike the other options, -v does not stop the interpreter: the reference implementation
-    // prints the version and carries on with whatever else was asked for.
+    // As in lua.c, -v does not stop the interpreter.
     if (showVersion) {
         console.log(`${PROGNAME} ${pkg.version} (${state.get('_VERSION')})`)
     }
@@ -364,16 +328,13 @@ async function run({ argv, actions, forceInteractive, showVersion, ignoreEnv, sc
 
     const hasScript = scriptIndex > 0
     const hasSnippet = actions.some((action) => action.type === 'e')
-    // Only a named script is called with arguments. Stdin falling in as the program when nothing
-    // else was named is run bare, as the reference implementation runs it.
+    // As in lua.c, stdin run because nothing else was named gets no arguments.
     const scriptArgs = hasScript ? argv.slice(scriptIndex + 1) : []
 
-    // doString and doFile call the chunk with no arguments, and the reference implementation hands
-    // the script everything in 'arg', so the chunk is loaded and resumed here instead. A thread of
-    // its own is what those two do as well, and it is what lets the script await.
+    // Not doString/doFile: they pass the chunk no arguments, and lua.c passes the script its args.
+    // A thread of its own lets the script await.
     const runScript = async (load) => {
-        // newThread leaves the thread on the state's stack, which is what keeps it from being
-        // collected while it runs.
+        // Left on the state's stack until the setTop below, which keeps it from being collected.
         const stackTop = state.getTop()
         const thread = state.newThread()
         try {
@@ -383,8 +344,8 @@ async function run({ argv, actions, forceInteractive, showVersion, ignoreEnv, sc
             }
             await thread.run(scriptArgs.length)
         } catch (error) {
-            // What the failed script left to be closed, which the pcall of the reference
-            // implementation closes on its way out. The reset reports the script's error again.
+            // Closes the failed script's to-be-closed variables, as lua.c's pcall would. It rethrows
+            // the script's error, hence the empty catch.
             try {
                 thread.resetThread()
             } catch {}
@@ -395,7 +356,7 @@ async function run({ argv, actions, forceInteractive, showVersion, ignoreEnv, sc
         }
     }
 
-    // Reading stdin to EOF and loading it as one chunk is what 'luaL_loadfile(L, NULL)' does.
+    // Read to EOF as one chunk, like luaL_loadfile(L, NULL).
     const runStdin = () => runScript((thread) => thread.loadString(fs.readFileSync(0, 'utf-8'), { name: '=stdin' }))
 
     if (hasScript) {
@@ -409,8 +370,6 @@ async function run({ argv, actions, forceInteractive, showVersion, ignoreEnv, sc
             await repl(lua, state, terminal)
         }
     } else if (!hasScript && !hasSnippet && !showVersion) {
-        // Nothing to run was named, so stdin is the program. On a terminal that means the REPL,
-        // and anywhere else it is a script read to EOF.
         if (isTTY) {
             await repl(lua, state, terminal)
         } else {
@@ -420,8 +379,7 @@ async function run({ argv, actions, forceInteractive, showVersion, ignoreEnv, sc
 }
 
 try {
-    // The interpreter's own argv, the first entry being its name, so 'arg' can be built with the
-    // same offsets the reference implementation uses.
+    // Shaped like lua.c's argv, program name first, so 'arg' gets the same offsets.
     await run(parseArgs([process.argv[1], ...process.argv.slice(2)]))
 } catch (err) {
     if (isExitStatus(err)) {

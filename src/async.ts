@@ -1,10 +1,7 @@
 import type Thread from './thread.js'
 import { type LuaInterruptError, LuaAbortError, LuaTimeoutError } from './types.js'
 
-/**
- * setImmediate under Node. In a browser a MessageChannel, because a nested setTimeout is clamped to
- * 4ms there while a message post is not; setTimeout as the last resort.
- */
+// MessageChannel because browsers clamp nested setTimeout to 4ms but not message posts.
 const macrotask: (task: () => void) => void = (() => {
     if (typeof setImmediate === 'function') {
         return (task: () => void) => void setImmediate(task)
@@ -21,12 +18,12 @@ const macrotask: (task: () => void) => void = (() => {
     return (task: () => void) => void setTimeout(task, 0)
 })()
 
-/** Whether the platform has JSPI, which is what lets an `:await()` suspend the wasm stack. */
+/** JSPI is what lets an `:await()` suspend the wasm stack. */
 export const canSuspend = (): boolean => typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function'
 
 /** A promise that knows whether anything has asked for its outcome. */
 class ObservedPromise extends Promise<unknown> {
-    // What `then` derives is an ordinary promise, with nobody to report to.
+    // Derived promises are plain ones, with nobody to report to.
     public static override get [Symbol.species](): PromiseConstructor {
         return Promise
     }
@@ -43,15 +40,14 @@ class ObservedPromise extends Promise<unknown> {
 }
 
 /**
- * Follows `run`, and hands its failure to `report` when nothing turned out to be waiting for it.
- * With that the failure is never an unhandled rejection, which is the host's to decide about and
- * in Node ends the process.
+ * Mirrors `run`, handing its failure to `report` instead when nothing awaited it, so it never
+ * becomes an unhandled rejection (which ends a Node process).
  */
 export function reportIfUnobserved(run: Promise<unknown>, report: (error: unknown) => void): Promise<unknown> {
     const promise = new ObservedPromise((resolve, reject) => void run.then(resolve, reject))
     // Through the prototype: the promise's own `then` would count this as somebody waiting.
     void Promise.prototype.then.call(promise, undefined, async (error: unknown) => {
-        // Whoever was handed the promise gets until the event loop turns to start waiting on it.
+        // Whoever got the promise has until the event loop turns to start waiting on it.
         await yieldToEventLoop()
         if (!promise.observed) {
             report(error)
@@ -60,13 +56,9 @@ export function reportIfUnobserved(run: Promise<unknown>, report: (error: unknow
     return promise
 }
 
-/**
- * A macrotask, so pending promise reactions *and* timers get a turn before Lua is resumed. A
- * microtask would starve timer driven code such as setTimeout based sleeps.
- */
+// A macrotask, not a microtask, so timers (setTimeout based sleeps) also get a turn before Lua resumes.
 export const yieldToEventLoop = (): Promise<void> => new Promise((resolve) => macrotask(resolve))
 
-/** The interrupt a deadline or aborted signal calls for, or undefined when neither has fired. */
 export function limitError(signal: AbortSignal | undefined, deadline: number | undefined): LuaInterruptError | undefined {
     if (signal?.aborted) {
         return new LuaAbortError('thread aborted')
@@ -82,10 +74,7 @@ export type SettleOutcome =
     | { status: 'rejected'; error: unknown }
     | { status: 'interrupted'; error: LuaInterruptError }
 
-/**
- * The promise an `:await()` stashed for the C trampoline's await hook to suspend on, along
- * with how to marshal its settled value back onto the Lua stack.
- */
+/** What an `:await()` stashes for the C trampoline's await hook to suspend on. */
 export interface PendingSuspend {
     run: Thread
     thread: Thread
@@ -94,7 +83,6 @@ export interface PendingSuspend {
     deadline: number | undefined
 }
 
-/** Awaits `promise`, but reports an interruption instead if `signal` aborts or `deadline` passes first. */
 export function settleOrInterrupt(promise: unknown, signal: AbortSignal | undefined, deadline: number | undefined): Promise<SettleOutcome> {
     const settled: Promise<SettleOutcome> = Promise.resolve(promise).then(
         (value) => ({ status: 'fulfilled', value }),
@@ -111,8 +99,8 @@ export function settleOrInterrupt(promise: unknown, signal: AbortSignal | undefi
             signal?.removeEventListener('abort', check)
             resolve(outcome)
         }
-        // A timer can fire early, and a delay above 2^31-1 overflows to 1ms in Node, so it is armed
-        // again until the deadline has passed.
+        // Re-armed until the deadline passes: timers can fire early, and Node turns delays above
+        // 2^31-1 into 1ms.
         const check = (): void => {
             const error = limitError(signal, deadline)
             if (error) {
@@ -128,7 +116,7 @@ export function settleOrInterrupt(promise: unknown, signal: AbortSignal | undefi
 }
 
 /**
- * Returned by a JS function through the C trampoline to ask it to suspend the wasm stack. The
- * function extension turns it into the -1 the trampoline reads; nothing else produces it.
+ * Returned by a JS function to ask the C trampoline to suspend the wasm stack. The function
+ * extension turns it into the -1 the trampoline reads.
  */
 export const SUSPEND: unique symbol = Symbol('wasmoon.suspend')

@@ -18,7 +18,7 @@ export default class LuaRuntime {
         return canSuspend()
     }
 
-    /** Loads the Lua wasm module. Stdio and the filesystem are shared by every state on it. */
+    /** Loads the Lua wasm module. */
     public static async load(luaModuleOpts: Readonly<LuaModuleOptions> = {}): Promise<LuaRuntime> {
         return new LuaRuntime(await LuaModule.initialize(luaModuleOpts))
     }
@@ -34,10 +34,7 @@ export default class LuaRuntime {
         return state
     }
 
-    /**
-     * Closes every state created from this runtime. The wasm module itself cannot be unloaded, so
-     * this frees the states rather than the runtime.
-     */
+    /** Closes every state created from this runtime. The wasm module itself cannot be unloaded. */
     public close(): void {
         for (const state of this.states) {
             state.close()
@@ -56,9 +53,8 @@ export default class LuaRuntime {
      * With `fs: 'host'`, and inside a mount, this writes to the real filesystem.
      */
     public writeFile(path: string, content: string | ArrayBufferView): void {
-        // Only when it is missing: mkdirTree walks every level and finds out by way of a thrown
-        // EEXIST, which costs several times the write itself once the directory is there -- and a
-        // real syscall per level with `fs: 'host'`.
+        // mkdirTree throws and catches EEXIST per level, costing more than the write itself (and a
+        // real syscall per level with `fs: 'host'`).
         const parent = this.path.dirname(path)
         if (!this.exists(parent)) {
             this.filesystem.mkdirTree(parent)
@@ -79,7 +75,7 @@ export default class LuaRuntime {
     public exists(path: string): boolean {
         // Outside the try, so that having no filesystem is an error rather than a missing file.
         const filesystem = this.filesystem
-        // Emscripten 7 dropped FS.analyzePath, which did this same lookup and caught its error.
+        // FS.analyzePath is gone since Emscripten 7.
         try {
             filesystem.lookupPath(path, { follow: true })
             return true
@@ -89,9 +85,9 @@ export default class LuaRuntime {
     }
 
     /**
-     * Writes out what Lua's files still buffer: the pending writes of every file a script has
-     * open, and of stdout and stderr. A file is flushed when it or its state is closed, and under
-     * Node all of them are as the process ends; this is for a host that reads a file in between.
+     * Flushes the buffered writes of every file Lua has open, stdout and stderr included. Files are
+     * flushed anyway when they or their state close, and under Node at process exit; this is for
+     * reading a file in between.
      */
     public flush(): void {
         this.module.flush()

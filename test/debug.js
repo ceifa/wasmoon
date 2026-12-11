@@ -1,6 +1,6 @@
 import { getState } from './utils.js'
 
-// This file was created as a sandbox to test and debug on vscode
+// Scratch file for debugging in VS Code.
 const state = await getState()
 state.set('potato', {
     test: true,

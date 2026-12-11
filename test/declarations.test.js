@@ -9,10 +9,8 @@ const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const TSC = join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc')
 
 /**
- * The declarations are what a consumer compiles against, under a resolution of their choosing and
- * not ours. One that cannot follow them reports nothing when it skips checking libraries, which
- * most projects do: every type the package exports is `any`, and a mistake in using it compiles.
- * So this compiles a consumer the way each resolution would, with the mistakes that have to be
+ * A resolution that cannot follow the declarations reports nothing under skipLibCheck: every export
+ * becomes `any`. So a consumer is compiled under each resolution, with the mistakes that must be
  * caught marked as expected.
  */
 describe('Type declarations', () => {
@@ -37,7 +35,7 @@ describe('Type declarations', () => {
         const project = createTempDir()
         writeFileSync(join(project, 'package.json'), JSON.stringify({ name: 'consumer', type: 'module' }))
         writeFileSync(join(project, 'index.ts'), CONSUMER)
-        // The package as it is installed: by name, through the `exports` of its package.json.
+        // Installed by name, so it resolves through the `exports` of package.json.
         mkdirSync(join(project, 'node_modules'))
         symlinkSync(ROOT, join(project, 'node_modules', 'wasmoon'), 'junction')
 

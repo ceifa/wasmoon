@@ -2,8 +2,7 @@ import { LuaRuntime } from '../dist/index.js'
 import assert from 'node:assert/strict'
 import { isMainModule, parseBenchOptions, runBenchmarks } from './utils.js'
 
-// The cost of the asynchronous paths on their own: every promise here is settled already, so what
-// is timed is the suspend and resume around it rather than whatever it would be waiting for.
+// Every promise here is already settled, so only the suspend and resume around it are timed.
 const AWAIT_COUNT = 20000
 const RUN_COUNT = 1000
 const PARKED_RUNS = 1000
@@ -78,7 +77,7 @@ async function printParkedRunMemory(lua) {
         const luaBefore = state.memory.used
 
         const runs = Array.from({ length: PARKED_RUNS }, () => state.doString('gate:await() return 1'))
-        // The runs park as their await hooks get to run, which takes a turn of the event loop.
+        // The runs only park once their await hooks run, a turn of the event loop later.
         await new Promise((resolve) => setTimeout(resolve, 20))
         globalThis.gc()
         const js = (process.memoryUsage().heapUsed - jsBefore) / PARKED_RUNS

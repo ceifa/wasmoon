@@ -106,7 +106,6 @@ describe('Mounts', () => {
 
         expect(readFileFromLua(state, '/scripts/inside.txt')).to.be.equal('BLOCKED')
 
-        // The mount point is no longer taken, so the same path can be mounted again.
         lua.mount('/scripts', outsideDir)
         expect(readFileFromLua(state, '/scripts/outside.txt')).to.be.equal('should stay unreachable')
     })
@@ -123,8 +122,7 @@ describe('Mounts', () => {
     })
 
     describe('validation', () => {
-        // Each case is the same call with a different mounts object, so they are listed rather than
-        // written out: [what is wrong, mounts, the message it has to be reported with].
+        // [what is wrong, mounts, expected message]
         const cases = [
             ['a host directory that does not exist', () => ({ '/scripts': join(hostDir, 'missing') }), /could not be read/],
             ['a host path that is a file', () => ({ '/scripts': join(hostDir, 'inside.txt') }), /is not a directory/],

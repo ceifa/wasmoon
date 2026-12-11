@@ -51,9 +51,8 @@ export default class LuaGarbageCollector {
     }
 
     /**
-     * Lua only reports the mode while switching, so this switches to incremental and back when
-     * that was not what ran. Not free on a generational state, where the switch back runs a minor
-     * collection.
+     * Lua only reports the mode while switching it, so this switches to incremental and back if needed. Not
+     * free on a generational state, where switching back runs a minor collection.
      */
     public getMode(): LuaGcMode {
         const previous = this.setMode('incremental')
@@ -64,8 +63,7 @@ export default class LuaGarbageCollector {
     }
 
     /**
-     * Lua defaults to incremental. Generational trades throughput on programs that keep most of
-     * what they allocate for lower pause times when most objects die young.
+     * Lua defaults to incremental. Generational usually suits programs where most objects die young.
      * @returns the mode that was running before.
      */
     public setMode(mode: LuaGcMode): LuaGcMode {
@@ -96,8 +94,7 @@ export default class LuaGarbageCollector {
     private call(what: LuaGcWhat, a = 0, b = 0): number {
         this.state.assertNotClosed()
         const result = this.state.module.lua_gc(this.state.address, what, a, b)
-        // lua_gc refuses every option while a collection is in progress, which from JS can only
-        // mean this was reached from a __gc or __close handler run by the collector itself.
+        // lua_gc refuses every option mid-collection, which from JS means a __gc or __close handler.
         if (result < 0) {
             throw new Error('the garbage collector cannot be controlled from inside a finalizer')
         }
