@@ -7,11 +7,7 @@ import { isSequence } from '../utils.js'
 
 type AnyFunction = (...args: any[]) => any
 
-/**
- * An instance's `__index`, as a chunk that takes the table of methods and the JS function that
- * reads everything else. Looking a method up is then a table access inside Lua, and only a field
- * or an accessor crosses into JS.
- */
+/** An instance's `__index` in Lua, so a method lookup is a table access and only fields and accessors cross into JS. */
 const INDEX_SOURCE = `local methods, get = ...
 return function(self, key)
     local method = methods[key]
@@ -32,10 +28,9 @@ const classNameOf = (ctor: LuaClass, options: LuaClassOptions): string => {
     return name
 }
 
-/** Where a number indexes from: an `Array` or typed array subclass is a sequence in Lua like any other. */
+/** An `Array` or typed array subclass is indexed from 1, like any Lua sequence. */
 const toJsIndex = (target: unknown, key: number): number => (isSequence(target) ? key - 1 : key)
 
-/** The class itself in Lua: called to construct, indexed for its static members. */
 class ClassObjectExtension extends TypeExtension<LuaClass> {
     private readonly staticMethods = new Map<string, AnyFunction>()
     private readonly construct: AnyFunction
@@ -93,7 +88,7 @@ class ClassObjectExtension extends TypeExtension<LuaClass> {
         return false
     }
 
-    /** One per name, so `Class.method == Class.method` in Lua. Called on the class, as JS would. */
+    /** One per name, so `Class.method == Class.method` in Lua. */
     private staticMethod(name: string): AnyFunction {
         let method = this.staticMethods.get(name)
         if (!method) {
@@ -105,11 +100,7 @@ class ClassObjectExtension extends TypeExtension<LuaClass> {
     }
 }
 
-/**
- * A class defined through `LuaState.defineClass`. Its instances cross into Lua by reference with a
- * metatable of the class's own, where methods follow Lua's convention and nothing else: the
- * receiver is the first argument, which `object:method(...)` passes.
- */
+/** Methods follow Lua's convention only: the receiver is the first argument, as `object:method(...)` passes it. */
 export default class ClassTypeExtension<T extends object = object> extends TypeExtension<T> {
     public readonly classObject: ClassObjectExtension
     private readonly members: ReadonlySet<string> | undefined
@@ -122,8 +113,8 @@ export default class ClassTypeExtension<T extends object = object> extends TypeE
     ) {
         super(state, classNameOf(ctor, options))
 
-        // Everything that can throw from here on is inside, the reading of the options too: the
-        // name is taken by now, and only the catch below gives it back.
+        // Everything that can throw, option reading included, must be inside: the name is taken by
+        // now, and only the catch gives it back.
         try {
             this.members = options.members && new Set(options.members)
             const { metamethods = {} } = options
@@ -139,7 +130,6 @@ export default class ClassTypeExtension<T extends object = object> extends TypeE
             }
             this.classObject = new ClassObjectExtension(state, this.name, ctor, options.statics && new Set(options.statics))
         } catch (error) {
-            // Nothing of a definition that failed stays behind, so the corrected one can be made.
             this.release()
             throw error
         }
@@ -166,7 +156,6 @@ export default class ClassTypeExtension<T extends object = object> extends TypeE
         module.lua_pop(L, 1)
     }
 
-    /** Every method the class and the ones it extends declare, short of `Object`'s own. */
     private collectMethods(): Record<string, AnyFunction> {
         const methods: Record<string, AnyFunction> = Object.create(null)
         const seen = new Set<string>(['constructor'])
@@ -177,8 +166,7 @@ export default class ClassTypeExtension<T extends object = object> extends TypeE
             proto = Object.getPrototypeOf(proto)
         ) {
             for (const key of Object.getOwnPropertyNames(proto)) {
-                // Seen even when it turns out to be an accessor, which then shadows a method of
-                // the same name further up the chain the way it does in JS.
+                // Accessors count as seen too, so they shadow a same-named method further up, as in JS.
                 if (seen.has(key)) {
                     continue
                 }
@@ -192,9 +180,8 @@ export default class ClassTypeExtension<T extends object = object> extends TypeE
     }
 
     /**
-     * One per name and shared by every instance, so `a.method == b.method` in Lua. Looked up on
-     * the receiver at each call rather than captured here, which is what lets a subclass that was
-     * not defined itself still answer with its own override.
+     * Shared by every instance, so `a.method == b.method` in Lua. Looked up on the receiver at each
+     * call, so a subclass not defined itself still answers with its own override.
      */
     private method(name: string): AnyFunction {
         let method = this.methods.get(name)

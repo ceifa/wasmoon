@@ -85,10 +85,9 @@ export function raw(fn: LuaRawFunction): LuaMarshalled<LuaRawFunction> {
 }
 
 /**
- * A function a proxy handed out for one of its target's members. It is called on that target
- * however Lua called it, so `obj.method(x)` and `obj:method(x)` both reach `obj.method(x)`: the
- * receiver a `:` call passes ahead of the arguments is dropped. An argument that is the target
- * itself is kept when the call was written with a dot, `obj.method(obj)`, which Lua can tell.
+ * A member function a proxy handed out, called on its target. A first argument that is the target
+ * itself is taken for the `:` receiver and dropped, so `obj.method(x)` and `obj:method(x)` both call
+ * `obj.method(x)`, and `obj.method(obj)` calls `obj.method()`.
  */
 export class BoundMethod extends LuaMarshalled<(...args: any[]) => unknown> {
     public constructor(

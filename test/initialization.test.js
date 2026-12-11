@@ -164,13 +164,10 @@ describe('Disposal', () => {
     })
 
     // lua_close hands the lua_State back to the wasm allocator, so a call that gets through
-    // afterwards is reading and writing memory something else may already own. These used to reach
-    // the bindings: some trapped with `table index is out of bounds`, `get` returned whatever was
-    // in the freed struct, and `call` reported the global as missing.
+    // afterwards touches memory something else may own: traps, stale `get`s, missing globals.
     describe('use after close', () => {
-        // The guard is one check per operation and none per stack value, so these are every entry
-        // point on the guarded side of that line. Split by shape rather than wrapped in a promise,
-        // to hold each one to throwing the way it does when the state is open.
+        // The guard is one check per operation, so these are every guarded entry point. Split by
+        // shape so each must throw the way it does when the state is open.
         const syncEntryPoints = {
             get: (state) => state.get('print'),
             set: (state) => state.set('x', 1),

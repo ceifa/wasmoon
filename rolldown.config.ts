@@ -4,18 +4,14 @@ import { defineConfig } from 'rolldown'
 import pkg from './package.json' with { type: 'json' }
 
 export default defineConfig({
-    // The CLI is an entry of its own: it imports the library by package name at run time rather
-    // than bundling a second copy of it, and is minified the same way.
+    // The CLI imports the library by package name at run time rather than bundling a second copy.
     input: { index: './src/index.ts', web: './src/web.ts', cli: './src/cli.js' },
     output: {
-        // A directory rather than a single file, because each glue module.ts imports on demand has
-        // to stay a chunk of its own: a load fetches only the one its `fs` asks for, and a browser
-        // bundle leaves the Node only host one alone.
+        // Each glue must stay its own chunk, so a load fetches only the one its `fs` asks for and a
+        // browser bundle leaves the Node-only ones alone.
         dir: 'dist',
         entryFileNames: '[name].js',
-        // Named rather than hashed, so the `browser` field in package.json can point at the Node
-        // ones. Nothing else is split off, and a chunk that is not a glue fails the build here
-        // rather than shipping under a glue's name.
+        // Named rather than hashed, so package.json's `browser` field can point at the Node ones.
         chunkFileNames: ({ facadeModuleId }) => {
             const glue = /\/build\/(?:(memory-node|host|none)\/)?glue\.js$/.exec(facadeModuleId ?? '')
             if (!glue) {
@@ -25,18 +21,12 @@ export default defineConfig({
         },
         format: 'esm',
         sourcemap: true,
-        // The glue arrives from emcc already minified and rolldown would otherwise re-print it
-        // several kilobytes larger than it started. Consumers minify us anyway -- which the
-        // Bundling suite covers -- so doing it here only decides what the package and a CDN
-        // consumer download. The sourcemap keeps our own frames readable. Module level names are
-        // mangled too, except that classes keep theirs: those are what a consumer sees, in a
-        // constructor's `name` and in the console, while the helpers between them are not.
+        // Otherwise rolldown re-prints the already minified glue several KB larger. Classes keep
+        // their names, which consumers see in a constructor's `name` and in the console.
         minify: { mangle: { toplevel: true, keepNames: { function: false, class: true } } },
     },
-    // Only the glue imports a node builtin now; the mounts reach node:fs through
-    // process.getBuiltinModule, which a bundler never has to resolve. The rest is the CLI's: the
-    // builtins it uses, the library it runs, and the package.json it reads its version from. The web
-    // entry imports the library beside it instead of carrying a copy, which a CDN page loads once.
+    // node:module is the glue's; the rest is the CLI's, except ./index.js, which the web entry imports
+    // instead of carrying its own copy of the library.
     external: ['node:module', 'node:fs', 'node:readline', 'wasmoon', '../package.json', './index.js'],
     plugins: [
         {
@@ -53,8 +43,8 @@ export default defineConfig({
             },
         },
         {
-            // The hash the CDN fallback holds the wasm it fetches to, so that a version published
-            // from other sources fails the fetch instead of instantiating against the wrong glue.
+            // Subresource integrity for the CDN fallback's wasm fetch, so a mismatched wasm fails the
+            // fetch instead of instantiating against the wrong glue.
             name: 'wasm-integrity',
             resolveId(source) {
                 if (source === 'wasm-integrity') {
@@ -72,24 +62,18 @@ export default defineConfig({
             },
         },
         {
-            // A node builtin is imported behind a runtime check for Node, which a bundler targeting
-            // the browser does not see, so it refuses to resolve it. webpack takes the comment; the
-            // others go by the `browser` field in package.json.
-            //
-            // In generateBundle rather than renderChunk because minification runs in between and
-            // strips comments: annotating earlier would leave the guard below passing while the
-            // published chunk had no annotation left in it. Column mappings on the one line this
-            // touches shift by the length of the comment, which only ever falls inside the glue --
-            // whose source the next plugin drops from the sourcemap anyway.
+            // Node builtins are imported behind a runtime check a browser-targeting bundler can't
+            // see, so it fails to resolve them. webpack honours this comment; the others use the
+            // `browser` field. In generateBundle because minification strips comments after
+            // renderChunk. The shifted sourcemap columns only fall inside the glue, whose source is
+            // dropped from the map below anyway.
             name: 'annotate-node-imports',
             generateBundle(_options, bundle) {
                 for (const chunk of Object.values(bundle)) {
                     if (chunk.type !== 'chunk') {
                         continue
                     }
-                    // Quotes of either kind, since a minifier picks its own, and the whitespace is
-                    // not optional to match: an import the output happens to wrap over several lines
-                    // is the same import, and skipping it would ship it unannotated.
+                    // Any quote style and any whitespace, since the minifier picks both.
                     chunk.code = chunk.code.replace(/import\(\s*(['"`])(node:[^'"`]+)\1\s*\)/g, 'import(/* webpackIgnore: true */ $1$2$1)')
                     const missed = /import\(\s*(?!\/\*)(['"`])node:/.exec(chunk.code)
                     if (missed) {
@@ -99,15 +83,11 @@ export default defineConfig({
             },
         },
         {
-            // The glue is generated and already minified onto one line, so its source is not worth
-            // publishing: carrying it costs a tenth of the package to map frames nobody reads. What
-            // is left of each sourcemap depends on whether anything else is in the chunk.
+            // The glue's source is generated and minified, yet would be a tenth of the package.
             name: 'trim-glue-sourcemaps',
             generateBundle(_options, bundle) {
-                // Rewritten through the emitted files rather than the written ones, because
-                // `chunk.map` is a snapshot of the Rust side and mutating it does not carry over.
-                // Counted per sourcemap: there is one for each glue, and a single flag would call
-                // it a success while another still shipped its copy.
+                // Edits the emitted map asset: `chunk.map` is a snapshot of the Rust side and
+                // mutating it does not carry over.
                 let trimmed = 0
                 for (const chunk of Object.values(bundle)) {
                     const map = bundle[`${chunk.fileName}.map`]
@@ -121,9 +101,7 @@ export default defineConfig({
                     }
 
                     if (parsed.sources.length === 1) {
-                        // Nothing but the glue in this chunk, so the mappings lead only to a file
-                        // that is not published and whose content is dropped below anyway. The whole
-                        // sourcemap goes, and with it the comment pointing at it.
+                        // A glue-only chunk: its map would lead only to unpublished source, so drop it.
                         delete bundle[`${chunk.fileName}.map`]
                         chunk.code = chunk.code.replace(/\n?\/\/# sourceMappingURL=.*$/, '\n')
                         trimmed++
@@ -131,15 +109,15 @@ export default defineConfig({
                     }
 
                     if (!parsed.sourcesContent?.[index]) {
-                        // A silent miss would quietly put the 85 KB back into every published package.
+                        // A silent miss would put the 85 KB back into every published package.
                         this.error(`${map.fileName} maps a glue but carries no source to drop`)
                     }
-                    // Our own sources are in here too, so only the glue's copy of itself goes.
+                    // Our own sources share this map, so only the glue's content goes.
                     parsed.sourcesContent[index] = null
                     map.source = JSON.stringify(parsed)
                     trimmed++
                 }
-                // One for each glue chunk.
+                // One per glue.
                 if (trimmed !== 4) {
                     this.error(`expected to trim the glue out of 4 sourcemaps, trimmed ${trimmed}`)
                 }

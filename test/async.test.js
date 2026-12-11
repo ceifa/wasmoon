@@ -90,8 +90,7 @@ describe('Async runs', () => {
             closed = true
         })
 
-        // Why the interrupt is an error raised into Lua rather than the run being dropped where it
-        // stands: cleanup that the script registered gets to run.
+        // The interrupt is raised into Lua rather than dropping the run, so registered cleanup runs.
         await expect(
             state.doString(
                 `
@@ -249,7 +248,6 @@ describe('Awaiting outside an async run', () => {
         state.set('ready', Promise.resolve(1))
         const fn = state.doStringSync('return function() return ready:await() end')
         expect(() => fn()).to.throw('make the function asynchronous with async(fn) in Lua or state.async(fn) in JS')
-        // The failed call leaves the state usable.
         expect(await state.doString('return ready:await()')).to.be.equal(1)
     })
 
@@ -295,7 +293,6 @@ describe('Awaiting outside an async run', () => {
         using state = await getState()
         const fn = state.doStringSync('return function() coroutine.yield() end')
         expect(() => fn()).to.throw('cannot yield in a Lua function called synchronously')
-        // The call thread is reusable afterwards.
         expect(state.doStringSync('return function() return 5 end')()).to.be.equal(5)
     })
 
@@ -319,7 +316,6 @@ describe('Awaiting outside an async run', () => {
         expect(await state.doString('return coroutine.yield(20)', { onYield: ([value]) => value + 1 })).to.be.equal(21)
         expect(state.doStringSync('return function(a) return a * 2 end')(4)).to.be.equal(8)
         await expect(state.doString('return ready:await()')).to.eventually.be.rejectedWith('no WebAssembly JSPI support')
-        // The failed await leaves the state usable.
         expect(await state.doString('return 3')).to.be.equal(3)
     })
 })
@@ -370,7 +366,6 @@ describe('state.async', () => {
         state.set('later', later)
         const fn = state.doStringSync('return function(value) return later(value):await() * 2 end')
         expect(await Promise.all([1, 2, 3].map((value) => state.async(fn)(value)))).to.be.eql([2, 4, 6])
-        // Synchronous calls keep working while those are parked, and after.
         const pending = state.async(fn)(5)
         expect(state.doStringSync('return function(value) return value + 1 end')(1)).to.be.equal(2)
         expect(await pending).to.be.equal(10)
@@ -556,7 +551,7 @@ describe('async', () => {
         expect(reported).to.have.length(1)
         expect(reported[0].message).to.include('lost')
 
-        // Someone waiting on the promise gets the error, and the handler is left out of it.
+        // A rejection someone awaits is not reported to the handler.
         await expect(state.doString('return async(function() later(1):await() error("seen") end)():await()')).to.eventually.be.rejectedWith(
             'seen',
         )

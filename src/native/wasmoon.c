@@ -1,10 +1,10 @@
 #include "lua.h"
-/* Lua's own headers, for the one place below that reads the globals table without a call. */
+/* Internal headers, for globals_have_metatable. */
 #include "lstate.h"
 #include "ltable.h"
 
-/* Matches the iteration order used to copy a table into a JS array. Empty tables
- * remain objects. This walk leaves the stack unchanged and invokes no metamethods. */
+/* Must match the order the JS side copies a table into an array in. Empty tables stay objects.
+ * Leaves the stack unchanged and invokes no metamethods. */
 int wasmoon_isarray(lua_State *L, int idx) {
     if (lua_rawlen(L, idx) == 0) {
         return 0;
@@ -22,8 +22,8 @@ int wasmoon_isarray(lua_State *L, int idx) {
     return (int)count;
 }
 
-/* Looks up a cached pushed value in a registry weak table. On hit leaves only the value on the
- * stack and returns 1; on miss leaves the cache table on the stack for the caller to store into. */
+/* On hit leaves only the cached value on the stack and returns 1; on miss leaves the cache table
+ * for the caller to store into. */
 int wasmoon_push_cached(lua_State *L, int cacheRef, int index, int expectedType) {
     lua_rawgeti(L, LUA_REGISTRYINDEX, cacheRef);
     if (lua_rawgeti(L, -1, index) == expectedType) {
@@ -34,7 +34,6 @@ int wasmoon_push_cached(lua_State *L, int cacheRef, int index, int expectedType)
     return 0;
 }
 
-/* Returns the address of the value's metatable without leaving it on the stack, or NULL. */
 const void *wasmoon_metatable_ptr(lua_State *L, int idx) {
     if (!lua_getmetatable(L, idx)) {
         return NULL;
@@ -44,11 +43,8 @@ const void *wasmoon_metatable_ptr(lua_State *L, int idx) {
     return ptr;
 }
 
-/*
- * Twins of the lua_Integer entry points that take a double where the originals take a 64 bit
- * integer. lua_Integer crosses the wasm boundary as a BigInt, so pushing a plain JS number would
- * otherwise convert to BigInt on every call; these let a number that is a safe integer skip that.
- */
+/* Twins of the lua_Integer entry points taking a double: lua_Integer crosses the wasm boundary as a
+ * BigInt, and these let a safe-integer JS number skip that conversion. */
 
 void wasmoon_pushinteger(lua_State *L, double n) {
     lua_pushinteger(L, (lua_Integer)n);
@@ -71,15 +67,14 @@ void wasmoon_rawseti(lua_State *L, int idx, double n) {
 }
 
 /*
- * The closure every JS function is pushed as. Its first upvalue is the reference box the function
- * extension reads; its second is the call hook, a lua_CFunction stored as light userdata.
+ * The closure every JS function is pushed as. Upvalue 1 is the reference box the function extension
+ * reads; upvalue 2 is the call hook, stored as light userdata.
  *
- * The call hook runs the JS function. When it returns -1 the JS side has stashed a promise and
- * asked to suspend, and the await hook is reached from this wasm frame with no JS frame in between,
- * which is what JSPI needs to switch the stack. The await hook answers with a JS reference, which
- * the resume hook consumes synchronously to restore the linear-memory stack before Lua can read
- * it: no promise reaction can interleave that restore. Neither hook is set on a platform without
- * JSPI, where the call hook never returns -1.
+ * A call hook returning -1 means the JS side stashed a promise and wants to suspend. The await hook
+ * is called from this wasm frame so no JS frame sits in between, which JSPI needs to switch stacks.
+ * The resume hook consumes its result synchronously, restoring the linear-memory stack before Lua
+ * reads it, so no promise reaction can interleave. Without JSPI neither hook is set and the call
+ * hook never returns -1.
  */
 
 static lua_CFunction await_hook;
@@ -106,17 +101,13 @@ void wasmoon_push_jsfunction(lua_State *L, lua_CFunction call_hook) {
 }
 
 /*
- * A global read or written from JS, where no Lua call is under the access to catch what it raises:
- * an __index or __newindex on the globals table is the script's code, and an error in it would
- * otherwise end in Lua's panic. The metatable is looked for at each access, since anything may
- * have set one in between, and only a table that has one pays for the pcall. In C so that this is
- * one call from JS either way, which is what the access costs to begin with.
+ * Global access from JS has no Lua call under it, so an error from an __index/__newindex on the
+ * globals table would end in a panic. Only a globals table with a metatable (checked on every
+ * access, since one may be set at any time) pays for the pcall. In C to keep it one call from JS.
  */
 
-/* Whether the globals table has a metatable, read where lapi.c's getGlobalTable reads it: the
- * slot of the registry's array that lstate.c puts it in. Through the API it is three calls (the
- * table pushed, its metatable asked for, the stack put back) that cost as much again as the
- * access itself, and they are what is left for a registry not laid out that way. */
+/* Reads the globals table where lapi.c's getGlobalTable does, avoiding three API calls that cost as
+ * much as the access itself. The API path is the fallback for a registry not laid out that way. */
 static int globals_have_metatable(lua_State *L) {
     Table *registry = hvalue(&G(L)->l_registry);
     if (l_likely(LUA_RIDX_GLOBALS <= registry->asize)) {
@@ -133,8 +124,7 @@ static int getglobal_protected(lua_State *L) {
     return 1;
 }
 
-/* lua_getglobal, returning the type of the value it pushed or, negated, the status of the error
- * it pushed in its place. */
+/* Returns the pushed value's type, or the negated status with the error pushed in its place. */
 int wasmoon_getglobal(lua_State *L, const char *name) {
     if (!globals_have_metatable(L)) {
         return lua_getglobal(L, name);
@@ -150,7 +140,7 @@ static int setglobal_protected(lua_State *L) {
     return 0;
 }
 
-/* lua_setglobal of the value on top, returning the status. An error takes the value's place. */
+/* Returns the status; on error the error object replaces the value. */
 int wasmoon_setglobal(lua_State *L, const char *name) {
     if (!globals_have_metatable(L)) {
         lua_setglobal(L, name);

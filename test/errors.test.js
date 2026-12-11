@@ -73,7 +73,6 @@ describe('Errors that cross JS on their way through Lua', () => {
         expect(
             await state.doString(`local ok, caught = pcall(each, function() boom() end) return { caught.name, same(caught) }`),
         ).to.be.eql(['TypeError', true])
-        // And it leaves Lua as the error it has been all along.
         await expect(state.doString('each(function() boom() end)')).to.be.rejected.then((error) => {
             expect(error.luaValue).to.be.equal(thrown)
         })
@@ -84,7 +83,6 @@ describe('Errors that cross JS on their way through Lua', () => {
         const error = await state.doString(`raised = { code = 7 } error(raised)`).catch((caught) => caught)
         expect(error).to.be.instanceOf(LuaError)
 
-        // Raised again: thrown by a function, or the rejection of an awaited promise.
         state.set('rethrow', () => {
             throw error
         })
@@ -92,7 +90,6 @@ describe('Errors that cross JS on their way through Lua', () => {
         state.set('failed', Promise.reject(error))
         expect(await state.doString('local ok, why = pcall(function() return failed:await() end) return why == raised')).to.be.true
 
-        // As a value: a global, and the argument an error handler is called with.
         state.set('caught', error)
         expect(await state.doString('return caught == raised')).to.be.true
         state.set('handle', (handler) => handler(error))
@@ -101,7 +98,7 @@ describe('Errors that cross JS on their way through Lua', () => {
 
     it('the handler of a promise:catch is given the value that was raised, not the LuaError', async () => {
         using state = await withEach()
-        // What a JS caller makes of a Lua function that fails: a promise rejected with a LuaError.
+        // Rejects with a LuaError, as a failing Lua function called from JS does.
         state.set('failing', () => state.doString(`error({ code = 404 })`))
 
         expect(

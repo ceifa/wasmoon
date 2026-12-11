@@ -754,7 +754,6 @@ describe('Thread lifecycle', () => {
     })
 
     it('resetThread should surface the error that stopped the thread', async () => {
-        // lua_resetthread reports the status the thread died with.
         using state = await getState()
         const thread = state.newThread()
         thread.loadString('error("boom")')
@@ -805,9 +804,8 @@ describe('Thread lifecycle', () => {
     })
 })
 
-// A lua_Integer is an i64, so pushValue converts a safe integer to a BigInt and anything outside
-// that range becomes a float. These cover both ends of the range, and the raw bindings, which take
-// the BigInt directly.
+// A lua_Integer is an i64: pushValue converts a safe integer to a BigInt and anything outside that
+// range becomes a float. The raw bindings take the BigInt directly.
 describe('Lua integer arguments', () => {
     const edges = [0, 1, -1, 2 ** 31, -(2 ** 31), 2 ** 32, Number.MAX_SAFE_INTEGER, -Number.MAX_SAFE_INTEGER]
 
@@ -898,8 +896,7 @@ describe('C string arguments', () => {
 
     it('should marshal a chunk longer than the wasm stack', async () => {
         using state = await getState()
-        // luaL_loadstring takes the whole chunk as a C string, unlike doString which hands over a
-        // pointer of its own.
+        // luaL_loadstring takes the chunk as a C string; doString hands over a pointer of its own.
         const script = `${'-- padding\n'.repeat(OVER_STACK / 10)}return 'compiled'`
 
         expect(state.module.luaL_loadstring(state.address, script)).to.be.equal(LuaReturn.Ok)

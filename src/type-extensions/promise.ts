@@ -5,11 +5,7 @@ import TypeExtension from '../type-extension.js'
 import { isPromise } from '../utils.js'
 import { SUSPEND } from '../async.js'
 
-/**
- * A bare thenable reaches here too, and only `then` is guaranteed on one. Adopting it into a real
- * promise is what makes catch/finally/await work on it, and is a no-op for the native promises
- * that make up almost every case.
- */
+/** A bare thenable has only `then`: adopting it gives it catch/finally/await, and costs a native promise nothing. */
 const asPromise = (self: unknown): Promise<any> => {
     if (!isPromise(self)) {
         throw new Error('self instance is not a promise')
@@ -17,10 +13,8 @@ const asPromise = (self: unknown): Promise<any> => {
     return Promise.resolve(self)
 }
 
-/** What a promise calls once it settles: a callback from Lua or JS, or nothing. */
 type Reaction = ((...args: any[]) => unknown) | null | undefined
 
-/** Why an `:await()` reached outside a suspendable run fails, for a platform with JSPI and one without. */
 const SYNCHRONOUS_AWAIT =
     'cannot await inside a synchronous call: run the script with doString, or make the function asynchronous with async(fn) in Lua or state.async(fn) in JS'
 const UNSUPPORTED_AWAIT =
@@ -30,18 +24,16 @@ class PromiseTypeExtension<T = unknown> extends TypeExtension<Promise<T>> {
     public constructor(state: LuaState, injectObject: boolean) {
         super(state, 'js_promise')
 
-        // A Lua function handed to a promise runs as a run of its own, so that it can await like the
-        // async function it stands in for. Anything else is passed through as it is.
+        // A Lua callback runs as a run of its own, so it can await like the async function it stands in for.
         const reaction = (callback: Reaction): Reaction => (state.isLuaFunction(callback) ? state.async(callback) : callback)
 
         this.deferMetatable(() => ({
-            // A plain object, which a metatable copies into a Lua table of methods.
             __index: {
                 next: (self: unknown, onFulfilled: Reaction, onRejected: Reaction) =>
                     asPromise(self).then(reaction(onFulfilled), reaction(onRejected)),
                 catch: (self: unknown, onRejected: Reaction) => asPromise(self).catch(reaction(onRejected)),
                 finally: (self: unknown, onFinally: Reaction) => asPromise(self).finally(reaction(onFinally)),
-                // Raw for the thread it is called on, which is where the settled value has to go.
+                // Raw for the thread it is called on, where the settled value has to go.
                 await: raw(((functionThread: Thread) => {
                     const self = asPromise(functionThread.getValue(1))
                     if (!state.module.stackCanSuspend) {
@@ -54,7 +46,6 @@ class PromiseTypeExtension<T = unknown> extends TypeExtension<Promise<T>> {
         }))
 
         if (injectObject) {
-            // Lastly create a static Promise constructor.
             state.set(
                 'Promise',
                 copy({
@@ -77,14 +68,13 @@ class PromiseTypeExtension<T = unknown> extends TypeExtension<Promise<T>> {
     }
 
     /**
-     * Hands the promise and how to marshal its result to the module's await hook, then returns the
-     * sentinel that makes the C trampoline reach that hook and suspend the wasm stack.
+     * Stashes the promise for the module's await hook; the returned sentinel makes the C trampoline
+     * call that hook and suspend the wasm stack.
      */
     private suspend(thread: Thread, promise: Promise<unknown>): typeof SUSPEND {
         const module = this.state.module
         module.ensureAwaitHook()
-        // Read from the run being resumed, not this thread, whose JS wrapper is often a fresh object
-        // without the run's limits on it.
+        // From the run, not this thread, whose JS wrapper is often a fresh object without its limits.
         const run = module.activeRun!
         const { deadline, signal } = run.runLimits
         module.pendingSuspend = { run, thread, promise, signal, deadline }

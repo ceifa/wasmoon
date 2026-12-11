@@ -321,9 +321,8 @@ describe('Promises', () => {
         // Building the trampolines the probe needs is what makes this slow, not the Lua work.
         this.timeout(30000)
         const lua = await getLua()
-        // The table object itself is not exported, so its length is probed instead: Emscripten
-        // reuses freed slots before growing the table, so a batch bigger than any plausible
-        // freelist exhausts that and the highest index handed out tracks the real length.
+        // The table is not exported, so its length is probed: Emscripten reuses freed slots first, so
+        // a batch bigger than any plausible freelist makes the highest index track the real length.
         const tableHighWater = () => {
             const pointers = []
             for (let i = 0; i < 200; i++) {

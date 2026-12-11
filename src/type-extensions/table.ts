@@ -6,10 +6,9 @@ import { type LuaGetCache, type LuaPushCache, LuaType } from '../types.js'
 export type TableType = Record<any, any> | any[]
 
 /**
- * The room one level of a copy asks for before it uses any: the table and one value for a push, a
- * key and a value for a read, and in both what marshalling the value puts on the stack meanwhile.
- * Asked for at every level because nothing else bounds how deep a value nests, and Lua checks
- * nothing on a push: past the end of the stack is somebody else's memory.
+ * Stack room for one level of a copy: table and value (push) or key and value (read), plus what
+ * marshalling the value pushes. Reserved at every level since nesting is unbounded and Lua does not
+ * check pushes: past the end of the stack is somebody else's memory.
  */
 const PUSH_SLOTS = 8
 const READ_SLOTS = 8
@@ -26,20 +25,17 @@ class TableTypeExtension extends TypeExtension<TableType> {
     }
 
     public getValue(thread: Thread, index: number, cache?: LuaGetCache): TableType {
-        // This is a map of Lua pointers to JS objects.
         const seenMap: LuaGetCache = cache ?? new Map()
         const pointer = thread.module.lua_topointer(thread.address, index)
 
         let table = seenMap.get(pointer) as TableType | undefined
         if (!table) {
-            // Every level of a nested table keeps a key and a value on the stack while it is
-            // walked, the first time to tell whether it is an array.
+            // Before isarray too, which walks the table on the stack.
             thread.ensureStack(READ_SLOTS)
             const arrayLength = thread.module.emscripten._wasmoon_isarray(thread.address, index)
             table = arrayLength ? new Array(arrayLength) : {}
 
-            // Registered before the values are read, so a table that contains itself resolves to
-            // this same object rather than to a second copy of it.
+            // Before the values are read, so a table that contains itself resolves to this object.
             seenMap.set(pointer, table)
             this.readTableValues(thread, index, seenMap, table, arrayLength > 0)
         }
@@ -47,20 +43,14 @@ class TableTypeExtension extends TypeExtension<TableType> {
         return table
     }
 
-    /**
-     * Copies an object or array into a new Lua table. Handing the cache on to the values inside is
-     * what makes the copy a deep one: a push that carries one copies the objects it meets, whatever
-     * the state would otherwise do with them.
-     */
     public push(thread: Thread, target: object, cache?: LuaPushCache): void {
         const { module, address: L } = thread
         const ownsCache = !(cache instanceof PushCache)
         let seenMap: PushCache
-        // Every level of a nested object keeps its table on the stack while its values are pushed.
         thread.ensureStack(PUSH_SLOTS)
         if (ownsCache) {
-            // One temporary table on the stack holds pushed copies for cycle/sharing resolution,
-            // avoiding per-table luaL_ref/luaL_unref churn and permanent registry growth.
+            // Pushed copies are kept in a temporary table on the stack, for cycles and shared
+            // objects, rather than with a luaL_ref each.
             seenMap = new PushCache(thread.getTop() + 1)
             module.lua_createtable(L, 0, 0)
         } else {
@@ -136,8 +126,8 @@ class TableTypeExtension extends TypeExtension<TableType> {
     }
 
     /**
-     * A key as the JS property name, which is how Lua would print it. A string, the usual case, is
-     * read in place: luaL_tolstring would look for a __tostring on it, push a copy and need a pop.
+     * A key as Lua would print it. A string is read in place: luaL_tolstring would look for a
+     * __tostring, push a copy and need a pop.
      */
     private readKey(thread: Thread, index: number): string {
         if (thread.module.lua_type(thread.address, index) === LuaType.String) {

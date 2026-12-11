@@ -114,7 +114,7 @@ describe('State', () => {
                 1: 5,
                 hello: 'everybody',
                 array: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-                // Emulate the lua function
+                // A function only compares equal to itself.
                 fn: value[1].fn,
             },
         }
@@ -601,7 +601,6 @@ describe('State', () => {
         `)
         }).to.throw('not enough memory')
 
-        // Remove the limit and retry
         state.memory.max = undefined
         state.loadString(`
         local a = 10
@@ -731,7 +730,6 @@ describe('State', () => {
         Legacy.create = (name) => new Legacy(name)
         state.set('Legacy', proxy(Legacy))
 
-        // Statics are reachable through the proxy.
         expect(await state.doString('return Legacy.create("legacy name"):getName()')).to.be.equal('legacy name')
         expect(await state.doString('return Legacy.new("made new"):getName()')).to.be.equal('made new')
         // A plain call stays a plain call: strict-mode `this` is undefined, as it would be in JS.
@@ -920,7 +918,6 @@ describe('State', () => {
         let output = ''
         state.getTable('_G', (index) => {
             state.setField(index, 'print', (val) => {
-                // Not a proper print implementation.
                 output += `${val}\n`
             })
         })
@@ -1279,9 +1276,8 @@ describe('State', () => {
     })
 
     it('yielding across a C-call boundary in a JS callback into Lua does not break lua state', async () => {
-        // A callback may await, but a coroutine.yield across a C-call boundary (here gsub's) still
-        // raises 'attempt to yield across a C-call boundary'. This checks that surfacing that error
-        // still leaves the lua global re-usable and doesn't cause JS to abort or some nonsense.
+        // A coroutine.yield across a C-call boundary (gsub's) still raises; surfacing that error must
+        // leave the state usable and not abort.
         using state = await getState()
         const testEmitter = new EventEmitter()
         state.set('yield', () => new Promise((resolve) => testEmitter.once('resolve', resolve)))
@@ -1503,7 +1499,7 @@ describe('State', () => {
         })`
         expect(state.get('print')).to.be.a('function')
 
-        // Given by the very value being set, while it is read on its way into Lua.
+        // The metatable is set by a getter of the value, while it is read on its way into Lua.
         const value = copy({
             get field() {
                 state.doStringSync(strict)

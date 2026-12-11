@@ -9,8 +9,7 @@ import pkg from '../package.json' with { type: 'json' }
 // Absolute, so a test can hand the child a cwd of its own.
 const CLI = fileURLToPath(new URL('../dist/cli.js', import.meta.url))
 
-// stdin defaults to closed, matching a piped invocation with nothing to read. Never a TTY here,
-// so the REPL branch and `-i` stay out of reach.
+// stdin is closed unless `input` is given, and never a TTY, so the REPL and `-i` are out of reach.
 const runCli = (args, { input, ...options } = {}) => {
     return new Promise((resolve, reject) => {
         const child = spawn(process.execPath, [CLI, ...args], {
@@ -29,8 +28,6 @@ const runCli = (args, { input, ...options } = {}) => {
     })
 }
 
-// For the runs that are expected to succeed, which is most of them: the only interesting part is
-// what reached stdout.
 const runOk = async (args, options) => {
     const { code, stdout, stderr } = await runCli(args, options)
 
@@ -59,7 +56,7 @@ describe('CLI', function () {
     }
 
     describe('scripts and snippets', () => {
-        // Covers the single snippet case too, which is why there is no separate test for it.
+        // Covers the single snippet case too.
         it('should run several -e snippets in order', async () => {
             expect(await runOk(['-e', 'print("first")', '-e', 'print("second")'])).to.be.equal('first\nsecond\n')
         })
@@ -88,8 +85,7 @@ describe('CLI', function () {
             expect(stdout.trim()).to.be.equal('table\t2\tfirst\tsecond\tfirst+second')
         })
 
-        // The table is aligned on the script name, so it sits at index 0 with the interpreter and
-        // the options that came before it at negative indices.
+        // arg[0] is the script; the interpreter and the options before it are at negative indices.
         it('should align arg on the script name', async () => {
             const script = writeScript('align.lua', 'print(arg[0], arg[-1], arg[-2])')
 
@@ -98,8 +94,7 @@ describe('CLI', function () {
             expect(stdout.trim().split('\t')).to.deep.equal([script, '', '-e'])
         })
 
-        // Without a script the alignment falls back to the interpreter, which puts the options
-        // themselves at positive indices.
+        // Without a script arg[0] is the interpreter, so the options are at positive indices.
         it('should align arg on the interpreter when there is no script', async () => {
             const stdout = await runOk(['-e', 'print(type(arg), #arg, arg[1], arg[2])'])
 
@@ -131,7 +126,6 @@ describe('CLI', function () {
             expect(stdout).to.include(`wasmoon ${pkg.version} `)
         })
 
-        // -v reports and carries on, rather than being a request to do nothing else.
         it('-v should still run whatever else was asked for', async () => {
             const stdout = await runOk(['-v', '-e', 'print("ran")'])
 
@@ -139,7 +133,7 @@ describe('CLI', function () {
             expect(stdout).to.match(/^wasmoon .*\nran\n$/)
         })
 
-        // It still counts as something to do, so stdin is not read as a program on top of it.
+        // -v counts as something to do, so stdin is not read as a program.
         it('-v alone should not run stdin', async () => {
             expect(await runOk(['-v'], { input: 'print("should not run")\n' })).to.not.include('should not run')
         })
@@ -156,7 +150,7 @@ describe('CLI', function () {
             expect(lFirst).to.be.equal('module\nsnippet\n')
         })
 
-        // The global has to hold the very table package.loaded does, not a copy of it.
+        // The global has to be package.loaded's table, not a copy.
         it('-l should require a module into a global of the same name', async () => {
             writeScript('mymod.lua', 'return { v = 5 }')
 
@@ -284,8 +278,7 @@ describe('CLI', function () {
             expect(await runOk(['-e', 'print(#io.read("a"))'], { input: 'abc' })).to.be.equal('3\n')
         })
 
-        // A named '-' is a script and is called like one; stdin falling in because nothing else was
-        // named is not, so the options in front of it are not arguments to it.
+        // A named '-' is a script and gets varargs; stdin run because nothing else was named does not.
         it('should only pass varargs to stdin when it was named with -', async () => {
             const [named, fallback] = await Promise.all([
                 runOk(['-', 'one', 'two'], { input: 'print("varargs:", ...)\n' }),

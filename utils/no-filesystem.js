@@ -1,11 +1,9 @@
-// Linked into the glue for `fs: 'none'`, which is built with FILESYSTEM=0. Emscripten's stand-ins
-// for the file syscalls there report success without doing anything, so `io.open` would hand back
-// a handle on fd 0 and `os.remove` would claim to have removed the file. These make every one of
-// them fail with ENOSYS instead, and hand stdio to the same per byte callbacks FS.init takes in
-// the other glues.
+// For the `fs: 'none'` glue (FILESYSTEM=0), whose stock file syscalls report success without doing
+// anything (`io.open` would return fd 0). These fail with ENOSYS instead, and route stdio to the
+// same per-byte callbacks FS.init takes in the other glues.
 //
-// Emscripten turns each function into source text, so nothing outside of them exists at run time:
-// the errno values are written out in place (ENOSYS is 52, EBADF is 8).
+// Emscripten inlines each function as source text, so nothing outside them exists at run time:
+// errno values are literals (ENOSYS is 52, EBADF is 8).
 
 addToLibrary({
     __syscall_openat: () => -52,

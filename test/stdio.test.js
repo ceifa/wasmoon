@@ -8,7 +8,7 @@ const collectOutput = async (stream, script) => {
     return output
 }
 
-// The empty string is what signals EOF, so reads past the end have to return it rather than undefined.
+// The empty string signals EOF, so reads past the end return it rather than undefined.
 const stdinFrom = (chunks) => {
     let index = 0
     return () => chunks[index++] ?? ''
@@ -28,8 +28,7 @@ describe('Custom stdout', () => {
     })
 
     it('should keep a character that is flushed in the middle intact', async () => {
-        // The two halves of 日 land in different writes, with the engine handing control back to
-        // JS in between.
+        // The two halves of 日 land in different writes, with control back in JS in between.
         const output = []
         const lua = await LuaRuntime.load({ stdout: (content) => output.push(content) })
         const state = lua.createState()

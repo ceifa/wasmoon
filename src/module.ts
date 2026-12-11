@@ -1,13 +1,11 @@
-// The types below are `@types/emscripten`'s ambient globals. They only resolve for a consumer who
-// lists "emscripten" in their own tsconfig `types`, so utils/reference-types.js puts a
-// `/// <reference types="emscripten" />` at the top of the emitted declarations to cover everyone
-// else. tsc drops the directive when it is written here, hence the build step.
+// The types below are `@types/emscripten` ambient globals. tsc drops a `/// <reference types>` written
+// here, so utils/reference-types.js adds it to the emitted declarations for consumers without it.
 import LuaBindings from './bindings.gen.js'
 import { canSuspend, limitError, type PendingSuspend, settleOrInterrupt, type SettleOutcome, yieldToEventLoop } from './async.js'
 import type LuaState from './state.js'
 import type Thread from './thread.js'
 import { defaultWarnHandler, LUA_REGISTRYINDEX, type LuaAddress, LuaReturn, LuaType, type LuaWarnHandler, PointerSize } from './types.js'
-// Rolldown plugins resolve these to the version on package.json and the hash of build/glue.wasm
+// Virtual modules: rolldown plugins resolve them to package.json's version and build/glue.wasm's hash.
 import version from 'package-version'
 import wasmIntegrity from 'wasm-integrity'
 
@@ -16,19 +14,16 @@ export type EnvironmentVariables = Record<string, string | undefined>
 /**
  * Which filesystem the Lua states see.
  *
- * - `'memory'`: Emscripten's in-memory filesystem, holding nothing but `/tmp`, `/home` and `/dev`.
- *   Identical in every environment, and reaches nothing on the host until a directory is handed to
- *   it through {@link LuaModuleOptions.mounts}.
- * - `'host'`: the real filesystem, through Node. Paths, the working directory, symlinks and
- *   permissions are the host's own, because every operation goes straight to `node:fs`. Node only,
- *   and no sandbox: Lua can read and write anything the process can.
- * - `'none'`: no filesystem at all, for a smaller download. Opening, removing or renaming a file
- *   fails, so does `require` of anything but a preloaded module, and the runtime's file methods
- *   throw. Stdio still works, through the stdin, stdout and stderr options.
+ * - `'memory'`: Emscripten's in-memory filesystem (`/tmp`, `/home`, `/dev`), the same everywhere.
+ *   Reaches nothing on the host except directories given through {@link LuaModuleOptions.mounts}.
+ * - `'host'`: the real filesystem through `node:fs`, with the host's paths, working directory and
+ *   permissions. Node only, and no sandbox: Lua can read and write anything the process can.
+ * - `'none'`: no filesystem, for a smaller download. File operations, `require` of anything but a
+ *   preloaded module and the runtime's file methods fail. Stdio still works through the options.
  */
 export type LuaFileSystem = 'memory' | 'host' | 'none'
 
-/** Emscripten's own path helpers, which work on the virtual filesystem rather than the host one. */
+/** Emscripten's path helpers, for the virtual filesystem rather than the host one. */
 export interface EmscriptenPath {
     isAbs: (path: string) => boolean
     normalize: (path: string) => string
@@ -46,15 +41,14 @@ export interface LuaEmscriptenModule extends EmscriptenModule {
     getValue: typeof getValue
     // FS and PATH are missing from `fs: 'none'`; NODEFS is only on the Node `fs: 'memory'` glue.
     FS: typeof FS
-    // Exported by the build, since Emscripten 7 no longer hangs the backends off FS.filesystems.
+    // Exported explicitly: Emscripten 7 no longer puts the backends on FS.filesystems.
     NODEFS: Emscripten.FileSystemType
     PATH: EmscriptenPath
     stringToNewUTF8: typeof stringToNewUTF8
     lengthBytesUTF8: typeof lengthBytesUTF8
     stringToUTF8: typeof stringToUTF8
     UTF8ToString: (ptr: number, maxBytesToRead?: number, ignoreNul?: boolean) => string
-    // Scratch space for a C string argument, on the wasm stack. Unwound by stackRestore rather
-    // than freed, so it stays correct when a Lua error longjmps out of the call.
+    // Unwound by stackRestore rather than freed, so it stays correct when a Lua error longjmps out.
     stringToUTF8OnStack: (str: string) => number
     stackSave: () => number
     stackRestore: (pointer: number) => void
@@ -65,15 +59,15 @@ export interface LuaEmscriptenModule extends EmscriptenModule {
 }
 
 /**
- * The filesystem every state on a runtime shares, as {@link LuaModule.emscripten}'s `FS`. In memory
- * unless the module was loaded with `fs: 'host'`, where the same API acts on the real one.
+ * The filesystem every state on a runtime shares. In memory unless loaded with `fs: 'host'`, where
+ * the same API acts on the real one.
  */
 export type EmscriptenFS = LuaEmscriptenModule['FS']
 
 export interface LuaModuleOptions {
     /**
-     * Where to load `glue.wasm` from. Defaults to next to this module, falling back to jsDelivr when
-     * there is nothing there to fetch (a page opened from `file:`, say).
+     * Where to load `glue.wasm` from. Defaults to next to this module, falling back to jsDelivr in a
+     * browser when that cannot be fetched (e.g. a page opened from `file:`).
      */
     wasmFile?: string | undefined
     /** Environment variables for the Lua states. */
@@ -82,34 +76,24 @@ export interface LuaModuleOptions {
     fs?: LuaFileSystem | undefined
     /**
      * Host directories to expose in the in-memory filesystem, keyed by the absolute path Lua sees.
-     * `{ '/scripts': './lua' }` makes `./lua/init.lua` readable and writable as `/scripts/init.lua`
-     * and leaves the rest of the host unreachable. Node only, and only with `fs: 'memory'`.
-     *
-     * Mount points cannot nest, and a host path has to name a directory that already exists.
+     * `{ '/scripts': './lua' }` exposes `./lua/init.lua` read-write as `/scripts/init.lua` and nothing
+     * else of the host. Node only, with `fs: 'memory'`. Mount points cannot nest, and each host path
+     * must be an existing directory.
      */
     mounts?: Readonly<Record<string, string>> | undefined
     /** Called once per read. An empty string (or nothing) means EOF. */
     stdin?: (() => string | null | undefined) | undefined
-    /**
-     * Called with each completed line, without the line break, and with a partial line when Lua
-     * flushes or suspends in the middle of one.
-     */
+    /** Called with each line, without the line break, or with a partial line when Lua flushes or suspends. */
     stdout?: ((content: string) => void) | undefined
     stderr?: ((content: string) => void) | undefined
-    /**
-     * Where diagnostics go, both while loading and from every state created on the runtime unless
-     * that state overrides it. Defaults to `console.warn`.
-     */
+    /** Where diagnostics go, while loading and from every state that does not override it. Defaults to `console.warn`. */
     onWarn?: LuaWarnHandler | undefined
 }
 
-// One-shot conversions, so a single stateless codec pair is shared by every module. Streaming
-// output keeps its own decoder in createOutputWriter, since a flush can cut a character in half.
 const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder()
 
-// Above this a dedicated allocation is used, so one huge string cannot permanently retain the
-// scratch buffer. Starts small and grows on demand up to this cap.
+// Larger strings get their own allocation, so one huge string cannot pin a huge scratch buffer.
 const INITIAL_STRING_BUFFER_SIZE = 256
 const REUSABLE_STRING_BUFFER_LIMIT = 64 * 1024
 // Worst case UTF-8 expansion for a JS (UTF-16) string.
@@ -117,43 +101,33 @@ const MAX_UTF8_BYTES_PER_CHAR = 3
 // LUA_RIDX_MAINTHREAD from lua.h.
 const LUA_RIDX_MAINTHREAD = 3
 
-// C string arguments are nearly always a fixed name -- a metatable name, '__name', a global or a
-// table key -- so their encoded form is kept instead of being rebuilt on every call. Bounded in
-// both directions because a caller can also index with arbitrary strings; past either bound the
-// wasm stack is used the way ccall does it.
+// C string arguments are nearly always fixed names (metatables, globals, keys), so their encoding is
+// cached. Bounded because callers can also pass arbitrary strings; past the bounds they go on the stack.
 const C_STRING_CACHE_LIMIT = 512
 const C_STRING_CACHE_MAX_LENGTH = 128
 
-/** How a marshalled string argument is turned into a pointer. Ordered so `None` is falsy. */
+/** `None` must stay 0: callers test the mode as falsy. */
 const enum StringArgument {
     None = 0,
-    /** A fixed name, worth keeping the encoded form of. */
     Cached = 1,
-    /** A one-off, encoded into scratch space every time so it cannot fill the cache. */
+    /** Re-encoded every time, so one-off strings cannot fill the cache. */
     Uncached = 2,
 }
 
-// Past this a marshalled string is put on the heap and freed as the call returns, rather than on the
-// wasm stack: that is 1MB, shared with the Lua calls made through it, and a whole chunk of source
-// passed to one of these would overflow it.
+// Longer strings go on the heap: the wasm stack is 1MB, shared with the Lua calls made through the
+// binding, and a whole chunk of source would overflow it.
 const STACK_STRING_LIMIT = 1024
 
 // Above this, TextEncoder with the cached buffer view beats copying byte by byte in JS (measured).
 const INLINE_ENCODE_LIMIT = 24
-// Above this, TextDecoder beats gathering the bytes in JS (measured). Its cost is nearly flat --
-// mostly the subarray view and the call -- while the inline path grows per byte; the two cross
-// here. Most reads are well under it: table keys, global names, short values.
+// Above this, TextDecoder beats gathering the bytes in JS (measured).
 const INLINE_DECODE_LIMIT = 32
-// The short strings read out of Lua are mostly the same few names over and over -- table keys,
-// globals, metamethod names -- so the string built for a run of bytes is kept and handed back the
-// next time those bytes are read, which also gives the property lookups it usually feeds the
-// same, already internalized string. Direct mapped on a hash of the bytes; a power of two.
+// Short reads are mostly the same few names, so their decoded strings are reused, which also keeps
+// the property lookups they feed on one internalized string. Direct mapped; must be a power of two.
 const DECODED_STRING_CACHE_SIZE = 32
 
-// The wasm value types Emscripten's function signature letters map to. `p` is a pointer, which is
-// an i32 in a build without MEMORY64.
+// Emscripten signature letters to wasm value types. `p` is i32, as the build has no MEMORY64.
 const WASM_SIGNATURE_TYPES: Record<string, number> = { i: 0x7f, p: 0x7f, j: 0x7e, f: 0x7d, d: 0x7c, e: 0x6f }
-// Depends only on the signature, so compiled once and shared across every runtime.
 const trampolineModules = new Map<string, WebAssembly.Module>()
 
 function wasmType(signature: string, letter: string): number {
@@ -165,13 +139,13 @@ function wasmType(signature: string, letter: string): number {
 }
 
 /**
- * A wasm module exporting a single imported function unchanged, which is how a JS callback is
- * given the wasm identity the indirect function table requires. See {@link LuaModule.addFunction}.
+ * A wasm module re-exporting its one imported function, which gives a JS callback the wasm identity
+ * the indirect function table requires. See {@link LuaModule.addFunction}.
  */
 function buildTrampolineModule(signature: string): WebAssembly.Module {
     const parameters = [...signature.slice(1)].map((letter) => wasmType(signature, letter))
     const results = signature[0] === 'v' ? [] : [wasmType(signature, signature[0])]
-    // Every count below is written as one byte, which LEB128 agrees with under 128.
+    // Every count below is written as one byte, which is valid LEB128 only under 128.
     if (parameters.length > 0x7f) {
         throw new Error(`unsupported wasm signature '${signature}': ${parameters.length} parameters`)
     }
@@ -186,7 +160,6 @@ function buildTrampolineModule(signature: string): WebAssembly.Module {
     return new WebAssembly.Module(Uint8Array.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, ...typeSection, ...importSection, ...exportSection]))
 }
 
-/** A {@link LuaModuleOptions.mounts} entry with both sides checked, ready for `FS.mount`. */
 interface ResolvedMount {
     /** Absolute, with no trailing slash and no `.` or `..` in it. */
     virtualPath: string
@@ -194,20 +167,18 @@ interface ResolvedMount {
     hostPath: string
 }
 
-// The only rule about `mounts` that is not about a single mount, so both the option and the method
-// report it with one voice.
 const MOUNTS_NEED_MEMORY_FS = `mounts belong to fs: 'memory'; with 'host' every host path is already reachable, and 'none' has nothing to mount into`
 
 /**
- * Synchronous and lazy, which is what lets a mount be added after loading without the load path
- * paying for a `node:fs` import it usually has no use for. Null anywhere but Node.
+ * Synchronous, so a mount can be added after loading without the load paying for a `node:fs`
+ * import it usually does not need. Null outside Node.
  */
 function nodeBuiltin<T>(name: string): T | null {
     return (globalThis.process?.getBuiltinModule?.(name) as T | undefined) ?? null
 }
 
-// Compiled once per URL and shared by every load from it, so another runtime skips both the download
-// and the compile. A failure leaves the cache, so a later load can try again.
+// Shared per URL so another runtime skips the download and compile. Failures are evicted so a
+// later load can retry.
 const compiledWasm = new Map<string, Promise<WebAssembly.Module>>()
 
 function compileWasm(url: string, isNode: boolean, integrity = ''): Promise<WebAssembly.Module> {
@@ -231,28 +202,25 @@ async function fetchAndCompileWasm(url: string, isNode: boolean, integrity: stri
     if (!response.ok) {
         throw new Error(`fetching ${url} failed with status ${response.status}`)
     }
-    // Streaming compiles while the bytes are still arriving, but refuses a response that was not
-    // served as application/wasm.
+    // compileStreaming refuses a response not served as application/wasm.
     if (response.headers.get('content-type')?.split(';')[0]?.trim() === 'application/wasm') {
         return await WebAssembly.compileStreaming(response)
     }
     return await WebAssembly.compile(await response.arrayBuffer())
 }
 
-/** The wasm next to the bundle, or the published copy on jsDelivr when a browser cannot reach that. */
 async function compileDefaultWasm(isNode: boolean, warn: LuaWarnHandler): Promise<WebAssembly.Module> {
     try {
         // Written in the shape bundlers look for, so they emit or inline the asset.
         return await compileWasm(new URL('glue.wasm', import.meta.url).href, isNode)
     } catch (err) {
-        // A browser can recover: a page opened from file: cannot fetch a sibling at all, and a
-        // bundler that neither emits nor inlines the asset leaves nothing there either. In Node it
-        // is just a broken install.
+        // In a browser a file: page cannot fetch a sibling, and a bundler may not emit the asset.
+        // In Node it is just a broken install.
         if (isNode) {
             throw err
         }
 
-        // Pinned to this version and to this build's hash, so it only covers a published release.
+        // Pinned to this version and build hash, so it only covers published releases.
         const remoteWasmFile = `https://cdn.jsdelivr.net/npm/wasmoon@${version}/dist/glue.wasm`
         warn(`could not load glue.wasm from next to the bundle, falling back to ${remoteWasmFile}`, err)
         try {
@@ -268,10 +236,7 @@ async function compileDefaultWasm(isNode: boolean, warn: LuaWarnHandler): Promis
     }
 }
 
-/**
- * Nothing here is left to fail later: an unreadable host path, or a mount point Emscripten would
- * put somewhere unexpected, is an error at once rather than a directory that silently turns up empty.
- */
+/** Validates eagerly, so a bad mount is an error now rather than a directory that turns up empty. */
 function resolveMount(virtualPath: string, hostPath: string): ResolvedMount {
     const where = `cannot mount '${hostPath}' at '${virtualPath}'`
 
@@ -281,9 +246,7 @@ function resolveMount(virtualPath: string, hostPath: string): ResolvedMount {
         throw new Error(`${where}: reaching a host directory needs node:fs, which only Node has`)
     }
 
-    // Absolute, at least one segment deep, and nothing that would move the mount elsewhere. Not
-    // normalized on the caller's behalf, so a path that means something else is refused rather than
-    // quietly changed.
+    // Deliberately not normalized: a path that means something else is refused, not quietly changed.
     const mountPoint = virtualPath.replace(/\/+$/, '')
     if (!/^(\/[^/]+)+$/.test(mountPoint)) {
         throw new Error(`${where}: the mount point has to be an absolute path below the root, such as '/scripts'`)
@@ -293,8 +256,7 @@ function resolveMount(virtualPath: string, hostPath: string): ResolvedMount {
     }
 
     if (hostPath.startsWith('~')) {
-        // Expanded by a shell rather than by node:path, so it would resolve to a directory named
-        // '~' below the cwd -- which is never what the caller meant.
+        // Only shells expand it; path.resolve would make it a directory named '~' under the cwd.
         throw new Error(`${where}: '~' is not expanded, so pass an absolute path (os.homedir() and a join)`)
     }
     const root = path.resolve(hostPath)
@@ -306,21 +268,16 @@ function resolveMount(virtualPath: string, hostPath: string): ResolvedMount {
         throw new Error(`${where}: '${root}' could not be read`, { cause: err })
     }
     if (!isDirectory) {
-        // NODEFS mounts lazily and would not notice until the first lookup inside it failed.
+        // NODEFS mounts lazily and would only fail on the first lookup inside it.
         throw new Error(`${where}: '${root}' is not a directory`)
     }
 
     return { virtualPath: mountPoint, hostPath: root }
 }
 
-/**
- * A mount inside another one would have its mount point created on the host it is mounted from, so
- * the two have to be disjoint. Checked against the mounts that are already live, which is what makes
- * the rule the same whether a mount arrives with the options or afterwards.
- */
+/** Mounts must be disjoint: a nested one would have its mount point created in the outer host directory. */
 function assertMountFits(live: readonly ResolvedMount[], candidate: ResolvedMount): void {
-    // The trailing slash on both sides keeps '/scripts2' from counting as being inside '/scripts',
-    // and an equal pair matches in both directions, so a mount point is never claimed twice.
+    // The trailing slashes keep '/scripts2' out of '/scripts'; an equal pair matches both ways.
     const overlapping = live.find(
         (mount) =>
             `${candidate.virtualPath}/`.startsWith(`${mount.virtualPath}/`) ||
@@ -339,30 +296,22 @@ function mountHostDirectory(emscripten: LuaEmscriptenModule, { virtualPath, host
     emscripten.FS.mount(emscripten.NODEFS, { root: hostPath }, virtualPath)
 }
 
-/** EAGAIN as Emscripten numbers it, which is WASI's numbering rather than the host's. */
+/** Emscripten uses WASI's errno numbering, not the host's. */
 const EAGAIN = 6
 /**
- * A `lua_Debug` as lua.h lays it out for wasm32: nine word sized fields, then `nups` and `nparams`
- * a byte each. Its size is 116 bytes, rounded up here.
+ * `lua_Debug` on wasm32: nine word sized fields, then `nups` and `nparams` a byte each. 116 bytes,
+ * rounded up.
  */
 const LUA_DEBUG_SIZE = 128
 const LUA_DEBUG_NPARAMS = 37
-/** The longest a read or write that has to wait sleeps between two attempts, in milliseconds. */
+/** In milliseconds. */
 const MAX_RETRY_DELAY = 10
 
 /**
- * Makes reads and writes on the host filesystem wait where the descriptor would rather not.
- *
- * C stdio knows nothing of a descriptor in non-blocking mode, and Node puts a pipe in it the
- * moment it creates `process.stdout` or `process.stdin` for one. From then on a write to a pipe
- * that is full fails with EAGAIN, which `io.write` reports and `print` does not even look at, so
- * the output of a script piped into something slower than itself is silently cut short. A read
- * from a pipe with nothing in it yet fails the same way, where it should wait for the input.
- *
- * So each one is tried again until it goes through. Node has no synchronous way to wait for a
- * descriptor, which leaves sleeping in between: not at all at first, since a reader that keeps up
- * makes room at once, and then a little longer each time, so that waiting on a reader that does
- * not costs next to nothing.
+ * Node makes stdio pipes non-blocking, which C stdio does not expect: a write to a full pipe fails
+ * with EAGAIN (`print` ignores it, silently truncating output) and a read from an empty one fails
+ * instead of waiting. So retry until it goes through; Node cannot wait on a descriptor
+ * synchronously, so sleep with a backoff that starts at zero.
  */
 function waitOnNonBlockingDescriptors(filesystem: EmscriptenFS): void {
     const sleeper = new Int32Array(new SharedArrayBuffer(4))
@@ -384,13 +333,12 @@ function waitOnNonBlockingDescriptors(filesystem: EmscriptenFS): void {
     filesystem.write = waiting(filesystem.write)
 }
 
-/** The modules to flush as the process ends, held weakly: a runtime nobody keeps is collected. */
+// Weak, so a runtime nobody keeps can still be collected.
 let flushedAtExit: Set<WeakRef<LuaEmscriptenModule>> | undefined
 
 /**
- * Has what C stdio still buffers written out as the Node process ends, as it is when a C program
- * does: a file a script left open would otherwise end up without its last writes, or empty.
- * Nothing else flushes them, short of closing the state or the file.
+ * Flushes C stdio at process exit, as a C program would: otherwise a file a script left open loses
+ * its last writes.
  */
 function flushAtExit(emscripten: LuaEmscriptenModule): void {
     if (flushedAtExit === undefined) {
@@ -400,7 +348,7 @@ function flushAtExit(emscripten: LuaEmscriptenModule): void {
                 try {
                     reference.deref()?._fflush(0)
                 } catch {
-                    // Nothing to report to, and the next module still has its files to write.
+                    // Nothing to report to; the other modules still need flushing.
                 }
             }
         })
@@ -420,7 +368,6 @@ interface PendingResume {
     outcome: SettleOutcome
 }
 
-/** Everything the wasm module needs before it starts, and nothing that outlives that. */
 interface PreRunConfig {
     env: EnvironmentVariables | undefined
     mounts: readonly ResolvedMount[]
@@ -430,8 +377,8 @@ interface PreRunConfig {
 }
 
 /**
- * Built from a record rather than closed over `initialize`'s scope, because Emscripten keeps
- * `Module.preRun` for the module's lifetime and a closure would pin everything around it with it.
+ * Not a closure over `initialize`: Emscripten keeps `Module.preRun` for the module's lifetime, and a
+ * closure would pin that whole scope.
  */
 function createPreRun(config: PreRunConfig): (initializedModule: LuaEmscriptenModule) => void {
     return (initializedModule: LuaEmscriptenModule): void => {
@@ -439,8 +386,7 @@ function createPreRun(config: PreRunConfig): (initializedModule: LuaEmscriptenMo
             Object.assign(initializedModule.ENV, config.env)
         }
 
-        // Nothing to do for `fs: 'host'`: that glue is NODERAWFS, so the filesystem already is the
-        // host's, working directory included.
+        // `fs: 'host'` needs nothing here: that glue is NODERAWFS, already the host's filesystem.
         for (const mount of config.mounts) {
             mountHostDirectory(initializedModule, mount)
         }
@@ -454,8 +400,7 @@ function createPreRun(config: PreRunConfig): (initializedModule: LuaEmscriptenMo
 export default class LuaModule extends LuaBindings {
     public static async initialize(opts: Readonly<LuaModuleOptions> = {}): Promise<LuaModule> {
         const warn = opts.onWarn ?? defaultWarnHandler
-        // Node rather than the browser, because the lookalikes (jsdom, an Electron renderer) are
-        // Node with a DOM bolted on, and asking about `window` gets those wrong.
+        // Not a `window` check: jsdom and Electron renderers are Node with a DOM bolted on.
         const isNode = typeof globalThis.process?.versions?.node === 'string'
 
         const fs = opts.fs ?? 'memory'
@@ -468,9 +413,7 @@ export default class LuaModule extends LuaBindings {
             throw new Error(MOUNTS_NEED_MEMORY_FS)
         }
 
-        // Resolved before the wasm is instantiated, so a mount that cannot work fails the load
-        // rather than leaving a module behind. Each one is checked against those already accepted,
-        // which is the same rule LuaModule.mount applies to a later arrival.
+        // Resolved before instantiating, so a bad mount fails the load rather than leaving a module behind.
         const mounts: ResolvedMount[] = []
         for (const [virtualPath, hostPath] of mountEntries) {
             const mount = resolveMount(virtualPath, hostPath)
@@ -478,14 +421,11 @@ export default class LuaModule extends LuaBindings {
             mounts.push(mount)
         }
 
-        // The wasm is fetched and compiled here rather than by the glue, so that it starts at once
-        // instead of after the glue chunk has arrived: the two downloads overlap, and the compile
-        // streams along with the wasm one.
+        // Fetched here rather than by the glue, so the wasm download and compile overlap the glue chunk's.
         const wasm = opts.wasmFile === undefined ? compileDefaultWasm(isNode, warn) : compileWasm(opts.wasmFile, isNode)
 
-        // Four glues over the one wasm, differing only in their filesystem and host bindings (see
-        // utils/build-wasm.sh). Each is a chunk of its own, imported on demand, so a load only
-        // downloads the one it asked for -- and a browser bundle stubs out the Node-only ones.
+        // Four glues over one wasm (see utils/build-wasm.sh), each its own chunk so only the one used
+        // is downloaded. Browser bundles stub out the Node-only ones.
         const glue =
             fs === 'host'
                 ? import('../build/host/glue.js')
@@ -497,9 +437,8 @@ export default class LuaModule extends LuaBindings {
 
         let [{ default: init }, wasmModule] = await Promise.all([glue, wasm])
         if (typeof init !== 'function') {
-            // The `browser` field points bundlers at a stub for the Node-only glues. If a browser
-            // bundle runs under a Node lookalike (jsdom, Electron renderer) with no mounts, fall
-            // back to the web memory glue instead of failing.
+            // The `browser` field stubs the Node-only glues. A browser bundle under a Node lookalike
+            // (jsdom, Electron renderer) can still use the web memory glue if it needs no mounts.
             if (fs === 'memory' && mounts.length === 0) {
                 ;({ default: init } = await import('../build/glue.js'))
             } else {
@@ -509,8 +448,8 @@ export default class LuaModule extends LuaBindings {
             }
         }
 
-        // Without a filesystem there is no FS.init to hand stdio to, so that glue takes it directly,
-        // with the defaults the other glues fall back to when given nothing.
+        // Without a filesystem there is no FS.init, so that glue takes stdio directly, with the same
+        // defaults the other glues use.
         const stdio =
             fs === 'none'
                 ? {
@@ -525,8 +464,7 @@ export default class LuaModule extends LuaBindings {
             ...(fs === 'none' ? {} : { stdin: opts.stdin, stdout: opts.stdout, stderr: opts.stderr }),
         })
 
-        // Emscripten waits on instantiateWasm without a way to fail it, so a failed instantiation
-        // settles the load through this instead.
+        // Emscripten gives instantiateWasm no way to fail, so a failure rejects the load through this.
         let instantiationFailed!: (error: unknown) => void
         const failure = new Promise<never>((_, reject) => {
             instantiationFailed = reject
@@ -559,9 +497,8 @@ export default class LuaModule extends LuaBindings {
 
     declare public wasmoon_set_await_hook: (hook: number, resumeHook: number) => void
     /**
-     * `lua_getglobal` for a caller with no Lua call under it: what an `__index` on the globals
-     * table raises is caught. Returns the type of the value pushed or, negated, the status of the
-     * error pushed in its place.
+     * `lua_getglobal` that catches errors from an `__index` on the globals, for callers with no Lua
+     * call below them. Returns the pushed type or, negated, the status of the error pushed instead.
      */
     declare public wasmoon_getglobal: (L: LuaAddress, name: string) => number
     /** `lua_setglobal` likewise, returning the status. An error takes the place of the value. */
@@ -570,25 +507,23 @@ export default class LuaModule extends LuaBindings {
     declare public wasmoon_push_cached: (L: LuaAddress, cacheRef: number, index: number, expectedType: LuaType) => number
     declare public wasmoon_metatable_ptr: (L: LuaAddress, idx: number) => LuaAddress
 
-    /** Live states on this runtime, keyed by main thread address. */
+    /** Keyed by main thread address. */
     public readonly states = new Map<LuaAddress, LuaState>()
-    /** The C function address shared by every closure `wasmoon_push_jsfunction` creates. */
+    /** The C function shared by every closure `wasmoon_push_jsfunction` creates. */
     public jsFunctionCFunction = 0
     /**
-     * What the message handler of the synchronous call in progress saw of the error it was called
-     * for: the traceback, which is gone once the call has unwound, and whether a JS function raised
-     * it. `Thread.pcall` sets these aside around the call, so one made inside another keeps its own.
+     * Set by the message handler of the running synchronous pcall: the traceback, gone once the call
+     * unwinds, and whether JS raised the error. `Thread.pcall` saves them around nested calls.
      */
     public pcallTraceback: string | undefined
     public pcallRaisedByJs = false
-    /** The mounts that are live, so a later one can be checked against them. */
     private readonly mounts: ResolvedMount[]
 
     private readonly cStringCache = new Map<string, number>()
     private readonly sharedFunctions = new Map<string, number>()
-    // Parallel value and count arrays avoid allocating a wrapper record per reference. Live slots
-    // hold a positive holder count; released slots hold the negated next free index (<= 0).
-    // External indices are one-based so a reference box never carries a null pointer.
+    // Parallel arrays, so no record is allocated per reference. Live slots hold a positive count;
+    // free slots hold the negated next free index (<= 0). Indices are one-based so a reference box
+    // never holds a null pointer.
     private readonly refValues: unknown[] = []
     private readonly refCounts: number[] = []
     private firstFreeReference = 0
@@ -596,69 +531,56 @@ export default class LuaModule extends LuaBindings {
     private readonly referenceIndexes = new WeakMap<WeakKey, number>()
     private lastRefIndex?: number
 
-    // Lua strings are byte arrays that may contain NUL, so they cannot go through Emscripten's
-    // NUL-terminated string marshalling. These work on pointers and explicit lengths instead.
+    // Lua strings may contain NUL, so these bypass Emscripten's NUL-terminated string marshalling.
     private readonly rawLuaToLString: (L: LuaAddress, idx: number, len: number) => number
     private readonly rawLuaLToLString: (L: LuaAddress, idx: number, len: number) => number
     private readonly rawLuaPushString: (L: LuaAddress, s: number) => number
 
-    // C writes these immediately before returning and we read them straight after with no
-    // interleaving await, so a single shared slot each stays reentrancy safe.
+    // C writes these right before returning and they are read right after with no await in between,
+    // so one shared slot each is reentrancy safe.
     private readonly sizeScratch: number
-    /** The two 32 bit slots {@link lua_gc} passes its variadic arguments through. */
     private readonly gcArgsScratch: number
     private readonly rawLuaGc: (L: LuaAddress, what: number, args: number) => number
-    /** The `nresults` out parameter for {@link lua_resume}, read by `Thread.resume`. */
+    /** The `nresults` out parameter for {@link lua_resume}. */
     public readonly resultCountScratch: number
-    /** The `lua_Debug` that {@link isJsFunctionAt} and {@link parameterCount} have Lua fill in. */
     private readonly debugScratch: number
     /**
-     * The light userdata a run interrupted by the debug hook is unwound with. Nothing but the hook
-     * ever pushes this address, and no Lua object can live at it, so finding it on the stack is
-     * proof that the error came from a limit rather than from the script -- see `Thread.assertOk`.
-     *
-     * Pushing the error itself is what this replaced. That allocates a userdata, where light
-     * userdata allocates nothing, and the hook fires at an arbitrary instruction, including under a
-     * `memory.max` tight enough that a real userdata would fail and report a memory error in place
-     * of the limit that was actually hit.
+     * The light userdata the debug hook unwinds an interrupted run with. Nothing else pushes this
+     * address, so finding it proves the error came from a limit (see `Thread.assertOk`). Light, so
+     * the hook allocates nothing: under a tight `memory.max` a real userdata would fail and report a
+     * memory error instead of the limit.
      */
     public readonly interruptToken: number
     /**
-     * The wasm stack pointer while control is in JS with none of our wasm frames below, captured
-     * once. A suspension frees the C stack from the run's frontier up to here, and restores it
-     * before resuming. See {@link installAwaitHook}.
+     * The wasm stack pointer with none of our frames below. A suspension frees the C stack from the
+     * run's frontier up to here and restores it before resuming. See {@link ensureAwaitHook}.
      */
     public readonly mainStackPointer: number
-    /** Whether the platform has JSPI. Without it an `:await()` is an error and everything else works. */
+    /** Without JSPI an `:await()` is an error and everything else works. */
     public readonly jspiSupported: boolean
-    /** `lua_resume` wrapped in `WebAssembly.promising`, or the plain export where there is no JSPI. */
+    /** `lua_resume` wrapped in `WebAssembly.promising`, or the plain export without JSPI. */
     public readonly suspendableResume: (...args: Parameters<LuaModule['lua_resume']>) => Promise<LuaReturn> | LuaReturn
     /**
-     * True only while nothing but wasm frames lie between a promising resume and the code that is
-     * running, so an `:await()` knows a suspend would reach the promising boundary. Whatever puts
-     * a JS frame in between sets it false for as long as that frame is there -- a synchronous entry
-     * point (doStringSync, a JS→Lua callback) around its own call, and a JS function that Lua
-     * called around itself -- so an await under one raises an error instead of trapping.
+     * True only while nothing but wasm frames lie between a promising resume and the running code,
+     * so a suspend would reach the promising boundary. Anything that puts a JS frame in between (a
+     * sync entry point, a JS function Lua called) clears it while that frame is live, so an await
+     * under it raises an error instead of trapping.
      */
     public stackCanSuspend = false
-    /**
-     * Read synchronously by the await hook right after the await closure returns, so a single slot
-     * is reentrancy safe.
-     */
+    /** Read synchronously by the await hook right after the await closure returns, so one slot is reentrancy safe. */
     public pendingSuspend: PendingSuspend | undefined
-    /** What `Thread.callProtected` is running under its pcall, read by the C function it pushed. */
+    /** What `Thread.callProtected` runs under its pcall, read by the C function it pushed. */
     public protectedBody: (() => void) | undefined
     /** The innermost Lua driver. Installed only while entering or continuing Lua. */
     public activeRun: Thread | undefined
     /**
-     * The coroutine whose call into JS is on the stack right now, or 0 outside of one. It is what
-     * a call back into Lua is nested in, which need not be the run's own thread: a coroutine the
-     * script made is deeper in C calls than the run that resumed it.
+     * The coroutine whose call into JS is on the stack, or 0. A call back into Lua nests in it, which
+     * need not be the run's own thread: a coroutine the script made is deeper in C calls.
      */
     public callingL: LuaAddress = 0
     private asyncSteps = 0
 
-    /** Amortized fairness across all runs; the common step allocates nothing. */
+    /** Fairness amortized across all runs; the common step allocates nothing. */
     public scheduleAsync(): Promise<void> | undefined {
         if (++this.asyncSteps < 256) {
             return undefined
@@ -669,14 +591,13 @@ export default class LuaModule extends LuaBindings {
     private stringBuffer = 0
     private stringBufferCapacity = 0
     private stringBufferView: Uint8Array | undefined
-    /** Set while {@link withCString} has lent the shared buffer out, so nothing else writes to it. */
     private stringBufferLent = false
     private awaitHookInstalled = false
-    // Initialized together on the first short ASCII read. Numeric-only runtimes need no cache.
-    // Empty slots hold '', which no non-empty read can match, under a hash of 0.
+    // Allocated lazily on the first short ASCII read. Empty slots hold '' under hash 0, which no
+    // non-empty read can match.
     private decodedStrings: string[] | undefined
     private decodedStringHashes!: Int32Array
-    // The hash last missed in each slot, so a string is kept only once it has been read twice.
+    // The hash last missed in each slot, so a string is cached only once it has been read twice.
     private candidateStringHashes!: Int32Array
 
     public constructor(
@@ -685,7 +606,7 @@ export default class LuaModule extends LuaBindings {
         fs: LuaFileSystem = 'memory',
         mounts: readonly ResolvedMount[] = [],
     ) {
-        // Binds the Lua C API, which is generated from the headers: see utils/create-bindings.js.
+        // The bindings are generated from the Lua headers by utils/create-bindings.js.
         super(module)
         this.onWarn = onWarn
         this.fs = fs
@@ -702,7 +623,7 @@ export default class LuaModule extends LuaBindings {
         this.wasmoon_push_cached = this.exported('wasmoon_push_cached')
         this.wasmoon_metatable_ptr = this.exported('wasmoon_metatable_ptr')
 
-        // One scratch block for all out parameters plus the unique interrupt token address.
+        // One block for every out parameter, plus a unique address for the interrupt token.
         const scratch = module._malloc(5 * PointerSize + LUA_DEBUG_SIZE)
         if (!scratch) {
             throw new Error('failed to allocate the scratch buffers for C out parameters')
@@ -792,7 +713,7 @@ export default class LuaModule extends LuaBindings {
         this.wasmoon_set_await_hook(awaitHook, resumeHook)
     }
 
-    /** Resolves any `lua_State*` to its Thread wrapper, avoiding wasm calls on the hot path. */
+    /** Resolves any `lua_State*` to its Thread wrapper, without wasm calls on the common paths. */
     public threadFor(L: LuaAddress): Thread {
         const active = this.activeRun
         if (active?.address === L) {
@@ -811,7 +732,7 @@ export default class LuaModule extends LuaBindings {
         return this.states.get(main)!.stateToThread(L)
     }
 
-    /** Registers a module-wide callback once, shared by every state and thread on this runtime. */
+    /** Registers a callback once per module, shared by every state and thread on it. */
     public sharedFunction(key: string, create: () => (...args: any[]) => any, signature: string): number {
         let pointer = this.sharedFunctions.get(key)
         if (pointer === undefined) {
@@ -822,8 +743,8 @@ export default class LuaModule extends LuaBindings {
     }
 
     /**
-     * Exposes a host directory in the in-memory filesystem, the way {@link LuaModuleOptions.mounts}
-     * does at load time and with the same checks. Node only, and only with `fs: 'memory'`.
+     * Exposes a host directory in the in-memory filesystem, like {@link LuaModuleOptions.mounts} does
+     * at load time. Node only, with `fs: 'memory'`.
      */
     public mount(virtualPath: string, hostPath: string): void {
         if (this.fs !== 'memory') {
@@ -837,10 +758,9 @@ export default class LuaModule extends LuaBindings {
     }
 
     /**
-     * Writes out what C stdio still buffers: the pending writes of every file a script has open,
-     * and of stdout and stderr. Closing a file or its state does this for that file, and under Node
-     * it happens by itself as the process ends, for a runtime that is still referenced by then.
-     * Throws when a write fails, which leaves the file as far as it got.
+     * Writes out what C stdio still buffers for every open file, stdout and stderr. Closing a file or
+     * its state also does it, and under Node so does process exit for a runtime still referenced.
+     * Throws when a write fails, leaving the file as far as it got.
      */
     public flush(): void {
         if (this.emscripten._fflush(0) !== 0) {
@@ -848,13 +768,13 @@ export default class LuaModule extends LuaBindings {
         }
     }
 
-    /** The emscripten module's `FS`, which a module loaded with `fs: 'none'` does not have. */
+    /** The emscripten module's `FS`. Throws with `fs: 'none'`. */
     public get filesystem(): EmscriptenFS {
         this.assertFilesystem()
         return this.emscripten.FS
     }
 
-    /** The emscripten module's `PATH`, which comes and goes with the filesystem. */
+    /** The emscripten module's `PATH`. Throws with `fs: 'none'`. */
     public get path(): EmscriptenPath {
         this.assertFilesystem()
         return this.emscripten.PATH
@@ -869,9 +789,8 @@ export default class LuaModule extends LuaBindings {
     /** Detaches a {@link LuaModule.mount}, leaving its mount point behind as an empty directory. */
     public unmount(virtualPath: string): void {
         this.filesystem.unmount(virtualPath)
-        // Dropped only once Emscripten agrees it was a mount point, so a failed unmount leaves the
-        // bookkeeping matching what is actually mounted. Compared the way resolveMount stored it,
-        // which is without the trailing slash Emscripten accepts here too.
+        // Only after Emscripten accepted the unmount, so the bookkeeping stays accurate. Emscripten
+        // also accepts a trailing slash, which resolveMount stripped.
         const mountPoint = virtualPath.replace(/\/+$/, '')
         const index = this.mounts.findIndex((mount) => mount.virtualPath === mountPoint)
         if (index >= 0) {
@@ -897,7 +816,7 @@ export default class LuaModule extends LuaBindings {
         if (!pointer) {
             return undefined
         }
-        // Copied, because the caller may outlive the next heap growth.
+        // Copied: a view would be detached by the next heap growth.
         return this.heap.slice(pointer, pointer + this.readPointer(this.sizeScratch))
     }
 
@@ -931,10 +850,9 @@ export default class LuaModule extends LuaBindings {
     }
 
     /**
-     * The counterpart to {@link writeString}. A short ASCII string is built with one
-     * `fromCharCode`: Emscripten's own decoder concatenates a character at a time below its
-     * TextDecoder threshold, which cost more than the decode itself for the names and keys that
-     * make up most reads here. A NUL is an ordinary byte, since the length is already known.
+     * Short ASCII is built with one `fromCharCode`: below its TextDecoder threshold Emscripten's
+     * decoder concatenates per character, which cost more than the decode for the short names that
+     * dominate. NUL is an ordinary byte here.
      */
     public readString(pointer: number, length: number): string {
         if (!length) {
@@ -959,8 +877,6 @@ export default class LuaModule extends LuaBindings {
                     this.candidateStringHashes = new Int32Array(DECODED_STRING_CACHE_SIZE)
                     this.decodedStrings = strings = new Array<string>(DECODED_STRING_CACHE_SIZE).fill('')
                 }
-                // The bytes are only compared once the whole hash matches, so a miss costs little
-                // more than the hashing pass.
                 const slot = hash & (DECODED_STRING_CACHE_SIZE - 1)
                 if (this.decodedStringHashes[slot] === hash) {
                     const cached = strings[slot]
@@ -969,9 +885,8 @@ export default class LuaModule extends LuaBindings {
                     }
                 }
                 const text = decodeAscii(heap, pointer, length)
-                // Kept on a repeated hash. A string seen once -- each value of a table being
-                // copied, say -- is normally not stored, which spares the store and keeps such a
-                // stream from pushing out the names read in between.
+                // Stored only on a repeated hash, so a stream of one-off strings (the values of a
+                // copied table) does not evict the names read in between.
                 if (this.candidateStringHashes[slot] === hash) {
                     strings[slot] = text
                     this.decodedStringHashes[slot] = hash
@@ -980,20 +895,17 @@ export default class LuaModule extends LuaBindings {
                 }
                 return text
             }
-            // Anything non-ASCII is decoded from the start, the same as the long strings below.
         }
         return textDecoder.decode(heap.subarray(pointer, pointer + length))
     }
 
     /**
      * Calls `use` with a NUL terminated copy of `value` in wasm memory, valid only for that call.
-     * The shared string buffer is lent out for as long as `use` runs: Lua reads a chunk out of it
-     * while parsing, and a collection in the middle of that can run a finalizer that pushes a
-     * string of its own, which then gets an allocation instead of the bytes still being read.
+     * The shared buffer is marked lent meanwhile: Lua may still be parsing from it when a GC runs a
+     * finalizer that pushes a string, which must then allocate instead of overwriting it.
      */
     public withCString<T>(value: string, use: (pointer: number, length: number) => T): T {
-        // The NUL is not part of the length, but a caller that reads the pointer as a C string
-        // (a chunk name, say) needs it there.
+        // The NUL is not counted in the length, but callers reading it as a C string need it.
         const capacity = value.length * MAX_UTF8_BYTES_PER_CHAR + 1
         const pointer = this.acquireStringBuffer(capacity)
         const lent = this.stringBufferLent
@@ -1008,11 +920,7 @@ export default class LuaModule extends LuaBindings {
         }
     }
 
-    /**
-     * Encodes `value` at `pointer` and returns the number of bytes written. The counterpart to
-     * {@link readString}: short ASCII takes a straight copy, because the subarray view TextEncoder
-     * needs costs more than the encoding does at that size.
-     */
+    /** Short ASCII is copied directly: TextEncoder's subarray view costs more than the encoding at that size. */
     private writeString(value: string, pointer: number, capacity: number): number {
         const heap = this.heap
         const length = value.length
@@ -1029,7 +937,7 @@ export default class LuaModule extends LuaBindings {
             if (index === length) {
                 return length
             }
-            // Anything non-ASCII is re-encoded from the start, overwriting what was copied above.
+            // Non-ASCII: re-encoded from the start, overwriting the partial copy.
         }
 
         let view: Uint8Array
@@ -1044,20 +952,15 @@ export default class LuaModule extends LuaBindings {
         return textEncoder.encodeInto(value, view).written
     }
 
-    /**
-     * The 32 bit word at `pointer`, without going through Emscripten's typed getValue. Also reads
-     * the out parameters the C API writes sizes and counts into, which are the same width.
-     */
+    /** The 32 bit word at `pointer`; also reads the C API's size and count out parameters, which are the same width. */
     public readPointer(pointer: number): number {
         return this.emscripten.HEAPU32[pointer >>> 2]
     }
 
-    /** The counterpart to {@link readPointer}. */
     public writePointer(pointer: number, value: number): void {
         this.emscripten.HEAPU32[pointer >>> 2] = value
     }
 
-    /** The current wasm stack pointer, saved so a suspended run's C frames can be restored. */
     public stackSave(): number {
         return this.emscripten.stackSave()
     }
@@ -1070,14 +973,9 @@ export default class LuaModule extends LuaBindings {
      * Puts a JS callback in the indirect function table and returns the pointer Lua calls it
      * through. Release it with {@link removeFunction}.
      *
-     * A plain JS function cannot go into the table, so it has to be wrapped by a wasm module that
-     * imports and re-exports it. Emscripten's addFunction builds that module per callback, after
-     * first provoking a TypeError to discover it is needed. The module depends only on the
-     * signature, so compiling it once per signature is most of the cost: a state installs five
-     * callbacks, which was over half of what creating one cost.
-     *
-     * Each call takes a slot of its own. Unlike Emscripten's, these are not deduplicated by
-     * callback identity, so registering the same callback twice needs releasing twice.
+     * Emscripten's addFunction compiles a wrapper module per callback; this compiles one per
+     * signature, which matters since every state installs several. Unlike Emscripten's, calls are not
+     * deduplicated by callback identity, so registering a callback twice needs releasing twice.
      */
     public addFunction(callback: (...args: any[]) => any, signature: string): number {
         let trampoline = trampolineModules.get(signature)
@@ -1087,7 +985,7 @@ export default class LuaModule extends LuaBindings {
         }
 
         const wrapped = new WebAssembly.Instance(trampoline, { e: { f: callback } }).exports.f as (...args: any[]) => any
-        // Already a wasm function, so this now takes Emscripten's slot bookkeeping and nothing else.
+        // Already a wasm function, so Emscripten only does the slot bookkeeping.
         return this.emscripten.addFunction(wrapped, signature)
     }
 
@@ -1096,18 +994,13 @@ export default class LuaModule extends LuaBindings {
         this.emscripten.removeFunction(pointer)
     }
 
-    /**
-     * The `__gc` handler for a userdata holding a reference index, which is what every reference
-     * holding type extension puts on its metatable and the same code for each of them. One per
-     * module rather than one per extension per state.
-     */
+    /** The `__gc` for reference boxes ({@link pushReferenceBox}), one per module rather than per extension per state. */
     public referenceGcFunction(): number {
         return this.sharedFunction(
             'ref_gc',
             () =>
                 (L: LuaAddress): number => {
-                    // Only a userdata pushed by a type extension holds a reference index, and those are
-                    // exactly one pointer wide.
+                    // Only reference boxes hold a reference index, and those are exactly one pointer wide.
                     const userdata = this.lua_touserdata(L, 1)
                     if (userdata && this.lua_rawlen(L, 1) === BigInt(PointerSize)) {
                         this.unref(this.readPointer(userdata))
@@ -1175,8 +1068,7 @@ export default class LuaModule extends LuaBindings {
             return existing
         }
 
-        // The slot is only taken once the WeakMap has accepted the value: it rejects one that cannot
-        // be held weakly (a primitive) with a TypeError, which must consume nothing.
+        // The WeakMap goes first: it throws on a primitive, and that must not consume a slot.
         const index = this.firstFreeReference || this.refValues.length + 1
         this.referenceIndexes.set(data as WeakKey, index)
         if (index === this.firstFreeReference) {
@@ -1218,8 +1110,8 @@ export default class LuaModule extends LuaBindings {
     }
 
     private trimReferences(): void {
-        // Shrink only by at least half, amortizing the free-list rebuild across released slots.
-        // Live indices stay put: Lua userdata and other states can still hold them.
+        // Only shrinks by at least half, amortizing the free-list rebuild. Live indices never move:
+        // Lua userdata and other states hold them.
         this.refValues.length = this.highestReference
         this.refCounts.length = this.highestReference
         this.firstFreeReference = 0
@@ -1236,14 +1128,12 @@ export default class LuaModule extends LuaBindings {
     }
 
     /**
-     * Pushes a fresh userdata holding a reference to `target`: the box every reference carrying
-     * type extension puts a JS value in. The layout, a single pointer sized slot holding the
-     * reference index, is known here, in {@link getReferenceBox} and in the `__gc` handler
-     * {@link referenceGcFunction} builds, and nowhere else.
+     * Pushes a userdata holding a reference to `target`: one pointer sized slot with the reference
+     * index, a layout shared only with {@link getReferenceBox} and {@link referenceGcFunction}.
      *
-     * The reference is the caller's to release until the box has a metatable carrying that `__gc`,
-     * which is what hands ownership to Lua.
-     * @returns the reference index, which also serves as the box's identity in a push cache.
+     * The reference is the caller's to release until the box gets a metatable with that `__gc`,
+     * which hands ownership to Lua.
+     * @returns the reference index, which also identifies the box in a push cache.
      */
     public pushReferenceBox(L: LuaAddress, target: unknown): number {
         const index = this.ref(target)
@@ -1253,9 +1143,8 @@ export default class LuaModule extends LuaBindings {
     }
 
     /**
-     * The JS value boxed in the userdata at `index`, or undefined when nothing is boxed there. With
-     * a `metatableName` only a userdata carrying that metatable counts; without one the caller has
-     * already established what it is looking at, so the check and the name it marshals are skipped.
+     * The JS value boxed in the userdata at `index`, or undefined. Without `metatableName` the
+     * metatable check is skipped, for callers that already know what they are looking at.
      */
     public getReferenceBox(L: LuaAddress, index: number, metatableName?: string): unknown {
         const userDataPointer = metatableName === undefined ? this.lua_touserdata(L, index) : this.luaL_testudata(L, index, metatableName)
@@ -1263,9 +1152,8 @@ export default class LuaModule extends LuaBindings {
     }
 
     /**
-     * Whether the function running at `level` of the call stack of `L` is one of the closures a JS
-     * function is pushed as. Level 0 is the function running now, or the one a dead coroutine
-     * stopped in.
+     * Whether the function at `level` of `L`'s call stack is a pushed JS function. Level 0 is the
+     * running function, or the one a dead coroutine stopped in.
      */
     public isJsFunctionAt(L: LuaAddress, level: number): boolean {
         if (!this.jsFunctionCFunction || !this.lua_getstack(L, level, this.debugScratch)) {
@@ -1277,19 +1165,19 @@ export default class LuaModule extends LuaBindings {
         return found
     }
 
-    /** The number of parameters the function at `index` declares, which is none for a C function. */
+    /** The parameters the function at `index` declares; always 0 for a C function. */
     public parameterCount(L: LuaAddress, index: number): number {
         this.lua_pushvalue(L, index)
         this.lua_getinfo(L, '>u', this.debugScratch)
         return this.heap[this.debugScratch + LUA_DEBUG_NPARAMS]
     }
 
-    /** The index {@link ref} already holds for `data`, without taking a count, or undefined. */
+    /** The index {@link ref} holds for `data`, without taking a count. */
     public getRefIndex(data: unknown): number | undefined {
         return this.referenceIndexes.get(data as WeakKey)
     }
 
-    // This is needed for some tests
+    // For tests.
     public getLastRefIndex(): number | undefined {
         return this.lastRefIndex
     }
@@ -1302,15 +1190,14 @@ export default class LuaModule extends LuaBindings {
         }
     }
 
-    // Never cache this: ALLOW_MEMORY_GROWTH swaps the underlying buffer when the heap grows, and
-    // Emscripten reassigns HEAPU8 to match.
+    // Never cache this: heap growth replaces the buffer and Emscripten reassigns HEAPU8.
     private get heap(): Uint8Array {
         return this.emscripten.HEAPU8
     }
 
     private acquireStringBuffer(size: number): number {
         if (size > REUSABLE_STRING_BUFFER_LIMIT || this.stringBufferLent) {
-            // Never zero bytes, which malloc may answer with the null this takes for a failure.
+            // malloc(0) may return null, which would read as a failure.
             const pointer = this.emscripten._malloc(size || 1)
             if (!pointer) {
                 throw new Error(`failed to allocate ${size} bytes for a string`)
@@ -1342,10 +1229,9 @@ export default class LuaModule extends LuaBindings {
     }
 
     /**
-     * A binding whose last argument is a `lua_Integer`, taking either a BigInt or a number. The
-     * BigInt goes to the C API as it is; a number, which has to be a safe integer, goes to the
-     * double taking twin of the same name in src/native/wasmoon.c, saving the BigInt conversion on
-     * every call. The integer is the last argument of each of these.
+     * For a binding whose last argument is a `lua_Integer`: a BigInt goes to the C API, a safe
+     * integer number to its double taking `wasmoon_` twin in src/native/wasmoon.c, sparing the
+     * BigInt conversion.
      */
     protected withIntegerArgument(name: string, twoArguments = false): (...args: any[]) => any {
         const bigintBinding = this.exported(name)
@@ -1363,7 +1249,7 @@ export default class LuaModule extends LuaBindings {
         }
     }
 
-    /** The wasm export `name`, which for a function that crosses only numbers is the binding itself. */
+    /** For a function that takes and returns only numbers, the raw export is the binding itself. */
     protected exported(name: string): (...args: any[]) => any {
         const raw = (this.emscripten as unknown as Record<string, unknown>)[`_${name}`]
         if (typeof raw !== 'function') {
@@ -1372,11 +1258,7 @@ export default class LuaModule extends LuaBindings {
         return raw as (...args: any[]) => any
     }
 
-    /**
-     * Wraps a C API export that marshals strings, avoiding Emscripten's ccall overhead. Fixed-name
-     * shapes (`nns`, `nnns`) take a fast path with no try/finally or rest-arg allocation on cache
-     * hits; everything else uses the general loop.
-     */
+    /** Wraps a C API export that takes strings, avoiding Emscripten's ccall overhead. */
     protected wrapWithStringArguments(raw: (...args: any[]) => any, signature: string): (...args: any[]) => any {
         const emscripten = this.emscripten
         const returnsString = signature[0] === 's'
@@ -1420,8 +1302,7 @@ export default class LuaModule extends LuaBindings {
             }
         }
 
-        // Fast paths for the two hot fixed-name shapes (getglobal/setglobal/setmetatable and
-        // getfield/setfield/testudata), avoiding try/finally and rest-arg overhead on cache hits.
+        // The hot fixed-name shapes skip try/finally and rest args on cache hits.
         if (signature === 'nns') {
             return (a: any, b: any): any => {
                 const pointer = this.toCString(b, StringArgument.Cached)
@@ -1438,13 +1319,11 @@ export default class LuaModule extends LuaBindings {
     }
 
     /**
-     * The C string pointer for a marshalled argument, or -1 when the caller has to put it in
-     * scratch space instead. Cached pointers are kept for the lifetime of the module, so they stay
-     * valid across the reentrant calls a metamethod can make while one of them is still in flight.
+     * Returns -1 when the caller has to put the string in scratch space. Cached pointers live as long
+     * as the module, so they stay valid across reentrant calls from metamethods.
      */
     private toCString(value: unknown, mode: StringArgument): number {
-        // A nullish argument is a null pointer rather than the text "null", as it was under ccall. A
-        // number is already one, which is what the `string|number` bindings pass.
+        // Nullish is a null pointer, not the text "null"; a number already is a pointer.
         if (value === null || value === undefined) {
             return 0
         }
@@ -1452,7 +1331,7 @@ export default class LuaModule extends LuaBindings {
             return value
         }
 
-        // Checked before the lookup, because hashing a long string costs more than the call saves.
+        // Before the lookup: hashing a long string costs more than caching saves.
         const text = value as string
         if (mode === StringArgument.Uncached || text.length > C_STRING_CACHE_MAX_LENGTH) {
             return -1
@@ -1471,7 +1350,7 @@ export default class LuaModule extends LuaBindings {
     }
 }
 
-// Common keys fit in eight bytes. Fixed-arity calls avoid a temporary array on cache misses.
+// Fixed-arity calls avoid a temporary array; common keys fit in eight bytes.
 function decodeAscii(heap: Uint8Array, pointer: number, length: number): string {
     switch (length) {
         case 1:
@@ -1524,7 +1403,7 @@ function decodeAscii(heap: Uint8Array, pointer: number, length: number): string 
     }
 }
 
-/** Whether `text`, ASCII of the length being read, is exactly the bytes at `pointer`. */
+/** `text` must be ASCII and as long as the bytes being compared. */
 function isAsciiAt(text: string, heap: Uint8Array, pointer: number): boolean {
     for (let index = 0; index < text.length; index++) {
         if (text.charCodeAt(index) !== heap[pointer + index]) {
@@ -1535,10 +1414,8 @@ function isAsciiAt(text: string, heap: Uint8Array, pointer: number): boolean {
 }
 
 /**
- * The callback is asked for more input whenever the C side runs out, and each call satisfies a
- * single read: once the returned text is consumed the read ends, so the next one asks again
- * instead of blocking for a whole buffer worth of input. An empty string (or nothing at all)
- * signals EOF.
+ * Each callback result satisfies a single read: once it is consumed the read ends, so the next one
+ * asks again instead of blocking for a whole buffer of input. An empty string means EOF.
  */
 function createInputReader(reader?: () => string | null | undefined): (() => number | null) | null {
     if (!reader) {
@@ -1554,13 +1431,12 @@ function createInputReader(reader?: () => string | null | undefined): (() => num
             if (typeof input !== 'string') {
                 throw new Error('stdin must return a string')
             }
-            // Not NUL terminated, so a NUL inside the input stays a regular byte.
             pending = textEncoder.encode(input)
             offset = 0
         }
 
         if (offset >= pending.length) {
-            // Ends the current read instead of asking for more, and makes the next one start over.
+            // Ends this read; the next one asks the callback again.
             pending = undefined
             return null
         }
@@ -1569,14 +1445,10 @@ function createInputReader(reader?: () => string | null | undefined): (() => num
     }
 }
 
-// Emscripten hands output over one byte at a time, so it has to be reassembled before it can be
-// decoded. Doubles from here as lines get longer.
+// Emscripten hands output over a byte at a time, so it is reassembled before decoding.
 const INITIAL_OUTPUT_CAPACITY = 256
-// Grown past this the buffer is dropped back to it once the line is out, rather than kept for the
-// module's lifetime: a single huge `io.write` would otherwise retain its whole capacity forever,
-// twice over for a runtime with both stdout and stderr. Dropping all the way back to the initial
-// capacity instead would make a script that writes long lines in a loop regrow from 256 bytes on
-// every one.
+// A buffer grown past this shrinks back to it after the line, so one huge `io.write` is not retained
+// forever, without making long lines in a loop regrow from the initial size every time.
 const MAX_RETAINED_OUTPUT_CAPACITY = 64 * 1024
 
 function createOutputWriter(writer?: (content: string) => void): ((charCode: number | null) => void) | null {
@@ -1584,21 +1456,18 @@ function createOutputWriter(writer?: (content: string) => void): ((charCode: num
         return null
     }
 
-    // Its own decoder, because a flush in the middle of a line can cut a multi byte character in
-    // half and the rest of it only arrives later.
+    // Its own decoder: a mid-line flush can split a multi byte character across two decodes.
     const decoder = new TextDecoder()
     let buffer = new Uint8Array(INITIAL_OUTPUT_CAPACITY)
     let length = 0
     let flushScheduled = false
 
     const emit = (endOfLine: boolean): void => {
-        // A CR right before the line break is part of the terminator, but one anywhere else is
-        // content and has to survive.
+        // Only a CR right before the line break is part of the terminator; elsewhere it is content.
         if (endOfLine && length > 0 && buffer[length - 1] === 13) {
             length--
         }
-        // Only the end of a line is a character boundary for sure, so anything else leaves a
-        // dangling character in the decoder to be completed by the next flush.
+        // Only a line end is surely a character boundary; otherwise the decoder keeps the partial one.
         const content = decoder.decode(buffer.subarray(0, length), { stream: !endOfLine })
         length = 0
         if (buffer.length > MAX_RETAINED_OUTPUT_CAPACITY) {
@@ -1625,9 +1494,8 @@ function createOutputWriter(writer?: (content: string) => void): ((charCode: num
 
         if (!flushScheduled) {
             flushScheduled = true
-            // Output that never ends in a newline (`io.write` without one, a prompt, ...) would
-            // otherwise sit here forever. Flushing on a microtask keeps it in the same line as
-            // whatever else the current run writes, while still handing it over once Lua is done.
+            // Otherwise output without a trailing newline (a prompt) would sit here forever. A
+            // microtask keeps it on one line with the rest of the current run's output.
             queueMicrotask(() => {
                 flushScheduled = false
                 if (length > 0) {

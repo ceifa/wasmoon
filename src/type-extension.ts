@@ -7,37 +7,28 @@ export interface MetatableOptions {
     /** Fail when the name is taken rather than leave the existing metatable alone. */
     exclusive?: boolean
     /**
-     * False for a metatable that goes on Lua tables rather than on reference boxes: it gets
-     * neither the `__gc` that releases a reference nor the protection from `getmetatable`.
+     * False for a metatable that goes on Lua tables rather than reference boxes: no `__gc` releasing
+     * a reference, and no protection from `getmetatable`.
      */
     boxed?: boolean
 }
 
-/**
- * One way a kind of value crosses between JS and Lua, and the owner of the metatable that marks
- * it on the Lua side. The state consults these in a fixed order (see `Marshaller`); what a caller
- * adds goes through `LuaState.defineType` and `LuaState.defineClass`.
- */
+/** One way a kind of value crosses between JS and Lua, and the owner of the metatable that marks it in Lua. */
 export default abstract class LuaTypeExtension<T> {
-    // Type name, for metatables and lookups.
     public readonly name: string
     /** Owns this extension's metatable and function pointers, so its lifetime bounds theirs. */
     protected state: LuaState
     /**
-     * A weak valued table in the registry mapping a reference index to the Lua value pushed for it
-     * (the userdata here, the closure over it in the function extension), so pushing the same value
-     * again returns that one instead of allocating another -- which also gives it a stable identity
-     * in Lua. Weak, so the cache never keeps a Lua value alive: an entry goes as soon as Lua drops
-     * the value, before the userdata's `__gc` releases the reference index it is keyed by. Per
-     * extension, because the same value pushed through two extensions must not share a userdata
-     * carrying the wrong metatable. Created on first use: table copies never use this cache,
-     * and states need not allocate caches for reference types they never push.
+     * Registry ref of a weak-valued table from reference index to the Lua value pushed for it, so the
+     * same JS value pushes as the same Lua value. Weak so it never keeps a value alive: the entry goes
+     * before the box's `__gc` releases the index it is keyed by. Per extension, so a value pushed
+     * through two extensions never shares a userdata with the wrong metatable. Lazy.
      */
     private cacheReference = 0
     private deferredMetamethods: (() => Record<string, unknown>) | undefined
 
     public constructor(state: LuaState, name: string) {
-        // Ahead of the registry, which only learns of a name once its metatable exists.
+        // Claimed here because the registry only learns of a name once its (maybe deferred) metatable exists.
         const { names } = state.marshaller
         if (names.has(name)) {
             throw new Error(`the name '${name}' is already taken in this state`)
@@ -62,15 +53,9 @@ export default abstract class LuaTypeExtension<T> {
     }
 
     /**
-     * Creates the metatable named after this extension and records this extension as its owner,
-     * which is what a read recognises a value of this type by. A boxed one (the default) is
-     * protected from `getmetatable` and `setmetatable` in Lua and carries the `__gc` that releases
-     * the reference a box pushed by {@link pushReference} holds. Each of `metamethods` is set on it,
-     * pushed the way any value is, except that a plain object is copied into a table whatever the
-     * state's `objects` option says.
-     *
-     * Only fills a metatable it created. A second extension under the same name on the same state
-     * finds the first one's and leaves it alone, unless it asked to be `exclusive`.
+     * A plain object among `metamethods` is copied into a table whatever `objects` says. Only fills a
+     * metatable it created: one already registered under the name is left alone (or, if
+     * `exclusive`, an error).
      */
     protected defineMetatable(metamethods: Record<string, unknown> = {}, { exclusive = false, boxed = true }: MetatableOptions = {}): void {
         const state = this.state
@@ -78,7 +63,7 @@ export default abstract class LuaTypeExtension<T> {
         const L = state.address
 
         const created = module.luaL_newmetatable(L, this.name) !== 0
-        // Whether created here or found, the metatable is on the stack.
+        // luaL_newmetatable pushes the metatable whether it created it or found it.
         const metatableIndex = module.lua_gettop(L)
         try {
             if (created) {
@@ -112,9 +97,8 @@ export default abstract class LuaTypeExtension<T> {
     }
 
     /**
-     * Undoes a definition that failed part way -- the constructor's claim on the name and the
-     * metatable {@link defineMetatable} registered -- so that the name is free for the corrected
-     * one. Only ever a metatable this extension created: one it merely found is somebody else's.
+     * Undoes a definition that failed part way, freeing the name for the corrected one. Drops the
+     * metatable only if this extension created it: one it merely found is somebody else's.
      */
     protected release(): void {
         this.state.marshaller.names.delete(this.name)
@@ -134,32 +118,24 @@ export default abstract class LuaTypeExtension<T> {
         module.lua_pop(L, 1)
     }
 
-    /**
-     * {@link defineMetatable}, put off until the first value of this type is pushed: building a
-     * metatable is most of what an extension costs, and a state pays it for every one it creates.
-     */
+    /** Put off until the first push: building the metatable is most of what an extension costs a state. */
     protected deferMetatable(metamethods: () => Record<string, unknown>): void {
         this.deferredMetamethods = metamethods
     }
 
-    /**
-     * The JS value of the Lua value at `index`, which the caller has already established to carry
-     * this extension's metatable. This base reads a reference box.
-     */
+    /** The caller has already established that the value at `index` carries this extension's metatable. */
     public getValue(thread: Thread, index: number, _cache?: LuaGetCache): T {
         return thread.module.getReferenceBox(thread.address, index) as T
     }
 
     /**
-     * Pushes `referent` boxed in a userdata carrying this extension's metatable -- or, if Lua still
-     * holds the value pushed for it before, that same value, so a JS value pushed twice is one value
-     * in Lua. With `closure`, a C function pointer, what is pushed and cached is instead a closure
-     * over the box, which it sees as its first upvalue.
+     * Pushes `referent` boxed in a userdata with this extension's metatable, or the value already
+     * pushed for it if Lua still holds one. `wrapClosure` replaces the box on top of the stack with
+     * a closure over it, and that is what is pushed and cached.
      */
     protected pushReference(thread: Thread, referent: unknown, wrapClosure?: (L: LuaAddress) => void): void {
         if (this.deferredMetamethods !== undefined) {
-            // Forgotten only once the metatable exists, so that a failure here is tried again by
-            // the next push instead of leaving the type without one for good.
+            // Cleared only once the metatable exists, so a failure is retried by the next push.
             this.defineMetatable(this.deferredMetamethods())
             this.deferredMetamethods = undefined
         }
@@ -181,8 +157,8 @@ export default abstract class LuaTypeExtension<T> {
         const pointer = module.pushReferenceBox(L, referent)
 
         if (LuaType.Nil === module.luaL_getmetatable(L, this.name)) {
-            // Pop the pushed nil value, the box and the cache table. The reference has to be
-            // released by hand: without a metatable the box has no __gc, so nothing else ever would.
+            // Pops nil, the box and the cache table. Without a metatable the box has no __gc, so the
+            // reference is released by hand.
             thread.pop(3)
             module.unref(pointer)
             throw new Error(`metatable not found: ${this.name}`)
@@ -195,9 +171,7 @@ export default abstract class LuaTypeExtension<T> {
             wrapClosure(L)
         }
 
-        // Remember the value for the next push of the same referent, then drop the cache table
-        // from under it. Weak, so this never outlives the value: once Lua collects it the box goes
-        // too, and its __gc releases the reference.
+        // Cache the value, then drop the cache table from under it.
         module.lua_pushvalue(L, -1)
         module.lua_rawseti(L, -3, pointer)
         module.lua_remove(L, -2)

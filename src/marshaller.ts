@@ -14,18 +14,15 @@ import { type LuaAddress, type LuaGetCache, type LuaPushCache, LuaType } from '.
 import { isPromise } from './utils.js'
 
 /**
- * Decides how each value crosses between JS and Lua for one state, and is shared by every thread
- * on it. The order is the whole rule, top to bottom:
+ * The order a value is pushed by, top to bottom:
  *
- * 1. A value wrapped by `copy`, `proxy`, `opaque` or `raw` crosses the way the wrapper says.
- * 2. A type defined with `defineType` takes what it matches, the most recently defined first.
- * 3. A class defined with `defineClass` takes its instances, the most derived class first, and
- *    itself.
- * 4. Everything else goes by what it is: `null`, a function, a promise, an `Error`, and lastly
- *    any other object, which is proxied or copied as the state's `objects` option says.
+ * 1. A `copy`, `proxy`, `opaque` or `raw` wrapper.
+ * 2. A `defineType` type that matches it, the most recently defined first.
+ * 3. A `defineClass` class, for its instances (most derived first) and for itself.
+ * 4. What it is: `null`, a function, a promise, an `Error`, and lastly any other object, proxied
+ *    or copied as `objects` says.
  */
 export default class Marshaller {
-    /** What an object nothing above claimed is pushed as. */
     public objects: 'proxy' | 'copy' = 'proxy'
 
     public functions!: FunctionTypeExtension
@@ -34,22 +31,17 @@ export default class Marshaller {
     public promises!: PromiseTypeExtension
     public errors!: ErrorTypeExtension
     public opaques!: UserdataTypeExtension
-    /** Only when the state injects `null`; without it a JS null is a Lua nil. */
+    /** Only when the state injects `null`; otherwise a JS null is nil. */
     public nulls: NullTypeExtension | undefined
 
     /**
-     * The extension behind each metatable this state created, keyed by the metatable's address.
-     * Those metatables are registry anchored for the state's whole life, so an address in here
-     * can never be reused by anything else while the map exists -- and going by the address rather
-     * than by `__name` means nothing a script writes into a metatable of its own can pass a value
-     * off as a reference box.
+     * Keyed by metatable address, not `__name`, so a script's own metatable cannot pass a value off
+     * as a reference box. The metatables are registry anchored, so an address is never reused.
      */
     public readonly owners = new Map<LuaAddress, LuaTypeExtension<unknown>>()
-    /** Every extension's name, taken from the moment it is created. */
     public readonly names = new Set<string>()
 
     private readonly types: DefinedTypeExtension[] = []
-    /** The defined types that also read Lua tables whose own metatable carries their `__name`. */
     private readonly typesByName = new Map<string, DefinedTypeExtension>()
     private readonly classesByPrototype = new Map<object, ClassTypeExtension>()
     private readonly classesByConstructor = new Map<unknown, ClassTypeExtension>()
@@ -71,7 +63,7 @@ export default class Marshaller {
         this.classesByConstructor.set(type.ctor, type)
     }
 
-    /** Pushes anything that is not a primitive: an object, a function, or null. */
+    /** Only for what is not a primitive: an object, a function, or null. */
     public push(thread: Thread, value: unknown, cache?: LuaPushCache): void {
         if (value === null) {
             if (this.nulls) {
@@ -123,14 +115,13 @@ export default class Marshaller {
         } else if (value instanceof Error) {
             this.errors.push(thread, value)
         } else if (cache !== undefined || this.objects === 'copy') {
-            // A cache means this is a value inside a table being copied, and a copy is a deep one.
+            // A cache means a value inside a table being copied, and a copy is deep.
             this.tables.push(thread, value, cache)
         } else {
             this.proxies.push(thread, value)
         }
     }
 
-    /** Reads a table, a userdata or a function. */
     public get(thread: Thread, index: number, type: LuaType, cache?: LuaGetCache): unknown {
         if (type === LuaType.Function) {
             return this.functions.getValue(thread, index)
@@ -141,8 +132,7 @@ export default class Marshaller {
             const metatablePtr = module.wasmoon_metatable_ptr(L, index)
             if (metatablePtr) {
                 let owner: LuaTypeExtension<unknown> | undefined = this.owners.get(metatablePtr)
-                // Only a table, whose content is all the type gets to see: a reference box is
-                // recognised by its metatable's address and by nothing a script can write.
+                // Tables only: a reference box must never be recognised by a `__name` a script can write.
                 if (owner === undefined && type === LuaType.Table && this.typesByName.size !== 0 && module.lua_getmetatable(L, index)) {
                     if (module.lua_getfield(L, -1, '__name') === LuaType.String) {
                         owner = this.typesByName.get(module.lua_tolstring(L, -1, null))
@@ -158,8 +148,7 @@ export default class Marshaller {
             }
         }
 
-        // Handing back an opaque Pointer hid the failure until the value was used, and
-        // it could not be pushed back into Lua anyway.
+        // Not a pointer: that would fail only once used, and could not be pushed back into Lua.
         const typeName = thread.module.lua_typename(thread.address, type)
         const metatableName = type === LuaType.Userdata ? thread.getMetatableName(index) : undefined
         const withMetatable = metatableName ? ` with metatable '${metatableName}'` : ''
@@ -171,7 +160,7 @@ export default class Marshaller {
 
     private pushMarshalled(thread: Thread, wrapped: LuaMarshalled, cache: LuaPushCache | undefined): void {
         const { target } = wrapped
-        // A wrapper says how an object or a function crosses. A primitive has only one way.
+        // A primitive crosses one way only, whatever the wrapper says.
         if (target === null || (typeof target !== 'object' && typeof target !== 'function')) {
             thread.pushValue(target)
             return
@@ -193,8 +182,7 @@ export default class Marshaller {
                     this.functions.push(thread, target as (...args: any[]) => unknown)
                 } else {
                     this.tables.push(thread, target, cache)
-                    // An object referenced twice in one push is one table, which comes back with
-                    // the metatable an earlier reference gave it. The first one given stays.
+                    // An object met twice in one push is one table: the first metatable given stays.
                     if (wrapped.metatable && thread.module.wasmoon_metatable_ptr(thread.address, -1) !== 0) {
                         break
                     }

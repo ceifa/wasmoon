@@ -25,42 +25,34 @@ import {
 import { isEmscriptenUnwind } from './utils.js'
 import { limitError, settleOrInterrupt, yieldToEventLoop } from './async.js'
 
-/**
- * What the debug hook enforces while a run is on a thread: a run's {@link LuaLimits} once it has
- * started, with the timeout turned into the moment it runs out.
- */
+/** The {@link LuaLimits} of a run in progress, with the timeout resolved to a deadline. */
 export interface ActiveLimits {
     /** Absolute timestamp, as returned by `Date.now()`. */
     deadline?: number | undefined
     maxInstructions?: number | undefined
     signal?: AbortSignal | undefined
     /**
-     * Whether the hook has already interrupted the run. A script may catch the first interrupt
-     * with a `pcall` and gets a hook period to wind down in; from the second one on the hook fires
-     * on every instruction, so that no loop of `pcall`s keeps the run alive.
+     * Set on the first interrupt, which a script may catch with `pcall`. From then on the hook
+     * fires on every instruction, so no loop of `pcall`s can keep the run alive.
      */
     interrupted?: boolean
 }
 
-// When the debug count hook is set, call it every X instructions.
 const INSTRUCTION_HOOK_COUNT = 1000
 
 const LUA_INTEGER_BITS = 64
 
 const TRACEBACK_HEADER = 'stack traceback:'
 
-/** LUA_MINSTACK from lua.h: the free slots a C function starts with, and a new thread a little over. */
+/** LUA_MINSTACK from lua.h: the free slots a C function is guaranteed. */
 const LUA_MINSTACK = 20
-/**
- * How many values are pushed without asking for the room first, which leaves the rest of
- * {@link LUA_MINSTACK} for what pushing one of them puts on the stack on the way.
- */
+/** Values pushed without lua_checkstack, leaving the rest of LUA_MINSTACK for what each push uses on the way. */
 const UNCHECKED_PUSHES = 8
 
 const NO_RESTORE = (): void => undefined
 /**
- * The limits of a thread no run is on, shared because a JS callback made from a coroutine gets a
- * thread wrapper of its own each time. Frozen, so a write to it fails loudly.
+ * Shared by every idle thread, since a JS callback from a coroutine gets a new wrapper each time.
+ * Frozen so a stray write throws.
  */
 const NO_LIMITS: Readonly<ActiveLimits> = Object.freeze({})
 const NO_DEFAULT_LIMITS: Readonly<LuaLimits> = Object.freeze({})
@@ -74,49 +66,36 @@ export default class Thread {
     /** How values cross between JS and Lua, shared by every thread on the same state. */
     public readonly marshaller: Marshaller
     protected readonly parent: Thread | undefined
-    /**
-     * The state this thread belongs to, or itself when it is the state. Resolved once here rather
-     * than walked on demand: it is what {@link isClosed} and the shared slots below consult, and
-     * those sit in front of the entry points the interop benchmarks measure.
-     */
+    /** The state, or itself. Cached rather than walked: {@link isClosed} reads it on benchmarked hot paths. */
     protected readonly rootThread: Thread
-    /**
-     * The limits a run starts under unless its own options say otherwise, as `state.limits`. Held
-     * by the state and read from there, so it means nothing on any other thread.
-     */
+    /** Backs `state.limits`; only meaningful on the state itself. */
     protected defaultLimits: LuaLimits = NO_DEFAULT_LIMITS
     private closed = false
     private running = false
     private rejectRun: (() => void) | undefined
     private hookCount = INSTRUCTION_HOOK_COUNT
-    /** The limits of the run this thread is on. Installed when it starts, removed when it ends. */
     private active: ActiveLimits = NO_LIMITS
     private instructionsUsed = 0
     /**
-     * The error the debug hook unwound the current run with. See {@link LuaModule.interruptToken}
-     * for why it is held here rather than pushed into Lua. The hook can fire on a Lua-created
-     * coroutine, so it writes to the active driver, which also owns its limits and lifecycle.
+     * Held here rather than pushed into Lua: see {@link LuaModule.interruptToken}. Written on the
+     * active run, since the hook can fire on a coroutine Lua created.
      */
     private pendingInterrupt: LuaInterruptError | undefined
     /**
-     * Whether Lua has stopped calling the debug hook on this thread. It disables the hook while
-     * one runs and enables it again once that returns, which a hook that raises never does: a
-     * `pcall` on the way out restores the flag, and without one the thread dies with its hook off.
-     * Resetting such a thread brings it back to life without a hook that works, so it must not be
-     * run again under a limit.
+     * Lua disables the hook while it runs and re-enables it on return, which a hook that raises
+     * never does (only a `pcall` restores it). Such a thread has no working hook, so it must not
+     * be reset and run under a limit again.
      */
     public hookLost = false
     /**
-     * The {@link LuaError} a JS function last raised again in the run this thread drives, as the
-     * value it was raised with. The run that error ends continues its traceback: see {@link raise}.
-     * Kept by the run rather than by the module, where two runs taking turns would find each
-     * other's, and held weakly, since a script that catches the error leaves nothing to take it
-     * from here and the error holds on to what it was raised with.
+     * The {@link LuaError} a JS function last re-raised in this run, so the error it ends can
+     * continue its traceback (see {@link raise}). Per run, since interleaved runs would see each
+     * other's on the module; weak, since a script that catches it leaves nothing to clear it.
      */
     private rethrown: WeakRef<LuaError> | undefined
     private closeListeners: Set<() => void> | undefined
 
-    /** The limits of the run this thread is driving, as an `:await()` reads them when it parks. */
+    /** The limits of the run this thread is driving; read by `:await()` when it parks. */
     public get runLimits(): Readonly<ActiveLimits> {
         return this.active
     }
@@ -131,8 +110,7 @@ export default class Thread {
 
     public newThread(): Thread {
         this.assertNotClosed()
-        // The new thread is left on this one's stack, which the callers that keep theirs there
-        // (the threads of nested calls, most of all) would otherwise run off the end of.
+        // The new thread stays on this stack; callers that keep theirs there (nested calls) would overflow it.
         this.ensureStack(1)
         const address = this.module.lua_newthread(this.address)
         if (!address) {
@@ -142,13 +120,11 @@ export default class Thread {
     }
 
     /**
-     * A new thread anchored in the registry instead of left on this thread's stack. The reference
-     * is what keeps it alive: `luaL_unref` it to let the thread go, or keep it forever for a
-     * thread meant to live as long as the state.
+     * A new thread anchored in the registry instead of left on this thread's stack. `luaL_unref`
+     * the reference to release it.
      */
     public newAnchoredThread(): { thread: Thread; reference: number } {
         const thread = this.newThread()
-        // Taken on this thread's stack, where newThread left the new one.
         const reference = this.module.luaL_ref(this.address, LUA_REGISTRYINDEX)
         return { thread, reference }
     }
@@ -168,8 +144,7 @@ export default class Thread {
     /** @param options.mode defaults to `'t'`. See {@link LuaLoadOptions.mode}. */
     public loadString(luaCode: string, options?: LuaLoadOptions): void {
         this.assertNotClosed()
-        // Lua copies the chunk while loading, so the shared buffer can be handed straight to it
-        // rather than encoded into an allocation of its own.
+        // Lua copies the chunk while loading, so the shared buffer needs no allocation of its own.
         this.assertOk(
             this.module.withCString(luaCode, (pointer, size) =>
                 this.module.luaL_loadbufferx(this.address, pointer, size, options?.name ?? pointer, options?.mode ?? 't'),
@@ -184,9 +159,8 @@ export default class Thread {
     }
 
     /**
-     * Raises a limit error in the coroutine running at `L`: the debug hook's way of stopping a run,
-     * and the await hook's for one parked past its deadline or on an aborted signal. The token is
-     * what {@link assertOk} recognises the error by.
+     * Raises a limit error in the coroutine running at `L`, from the debug or await hook.
+     * {@link assertOk} recognises it by the pushed token.
      */
     public interruptWith(error: LuaInterruptError, L = this.address): number {
         ;(this.module.activeRun ?? this).pendingInterrupt = error
@@ -208,9 +182,8 @@ export default class Thread {
         module.callingL = 0
         let result: LuaReturn
         try {
-            // Resumed from the coroutine it is made inside of, which is what counts the two as
-            // nested: Lua, to JS, to Lua... ends in Lua's own "C stack overflow" at the depth Lua
-            // allows C calls to nest, rather than wherever the JS stack happens to run out.
+            // Passing the enclosing coroutine as `from` makes Lua count Lua -> JS -> Lua as nested C
+            // calls, so deep recursion ends in Lua's "C stack overflow" rather than a JS one.
             result = module.lua_resume(this.address, this.nestedIn(calling, previousRun), argCount, dataPointer)
         } finally {
             module.activeRun = previousRun
@@ -218,7 +191,7 @@ export default class Thread {
             module.callingL = calling
         }
         if (result <= LuaReturn.Yield) {
-            // Alive, so whatever interrupt the hook raised was caught by a pcall on the way.
+            // Still alive, so a pcall caught any hook interrupt and restored the hook.
             this.hookLost = false
         }
         return { result, resultCount: module.readPointer(dataPointer) }
@@ -243,20 +216,18 @@ export default class Thread {
     }
 
     /**
-     * Runs the function and arguments on this thread's stack to completion, as a run that an
-     * `:await()` can suspend. Under the state's limits, with `options` over them.
+     * Runs the function and arguments on this thread's stack to completion; `:await()` can suspend
+     * it. Uses the state's limits, overridden by `options`.
      *
-     * A run that fails leaves the thread as the error found it, to-be-closed variables pending,
-     * until {@link resetThread} closes them and reports the error the thread stopped with.
+     * A failed run leaves to-be-closed variables pending until {@link resetThread} closes them.
      */
     public run(argCount = 0, options?: LuaRunOptions): Promise<MultiReturn> {
         return this.runToEnd(argCount, options, false)
     }
 
     /**
-     * {@link run} for a thread its owner drops when the run fails, as the state does with the ones
-     * it runs chunks and async calls on: nothing is left to look at such a thread, so what the
-     * error left pending is closed here, while the limits of the run still hold for it.
+     * {@link run} for a thread its owner drops on failure: what the error left pending is closed
+     * here, while the run's limits still apply.
      */
     protected static runDisposable(thread: Thread, argCount: number, options?: LuaRunOptions): Promise<MultiReturn> {
         return thread.runToEnd(argCount, options, true)
@@ -273,7 +244,7 @@ export default class Thread {
             restore = this.enterRun(options, false)
             return await this.watchRun(this.drive(argCount, options))
         } catch (error) {
-            // Ahead of the restore below, so that the limits still hold for what this runs.
+            // Before restore(), so the run's limits still apply to the __close handlers.
             if (closeOnFailure) {
                 this.closePending()
             }
@@ -286,21 +257,19 @@ export default class Thread {
     }
 
     /**
-     * Closes the to-be-closed variables a failed run left pending. A `lua_pcall` does this as it
-     * unwinds, but an error leaves a coroutine's stack as it was, for the traceback to be read off
-     * it, and nothing closes those variables until the coroutine itself is closed.
+     * Unlike `lua_pcall`, an error leaves a coroutine's stack intact (for the traceback), so its
+     * to-be-closed variables stay pending until the coroutine is closed.
      */
     private closePending(): void {
         if (!this.isClosed()) {
-            // An error in a __close handler has nowhere to go: the run already failed with its own.
+            // Status ignored: the run already failed with its own error.
             this.closeThread()
         }
     }
 
     /**
-     * `lua_closethread`, which runs the `__close` handlers of whatever the thread still has
-     * pending. Those are the script's code, run from here with JS frames under them: a run of
-     * this thread's own, which no `:await()` can suspend.
+     * Runs `lua_closethread`, calling the pending `__close` handlers. They run with JS frames
+     * under them, so no `:await()` can suspend them.
      */
     public closeThread(): LuaReturn {
         this.assertNotClosed()
@@ -321,9 +290,8 @@ export default class Thread {
     }
 
     /**
-     * The coroutine a resume of this one is nested in, for Lua to go on counting C calls from: the
-     * one whose call into JS this is made under, or failing that the run that was active, which is
-     * as far as a path into JS that does not say who called can be traced.
+     * The `from` coroutine for Lua's C-call nesting count: the one that called into JS, or failing
+     * that the active run.
      */
     private nestedIn(calling: LuaAddress, previousRun: Thread | undefined): LuaAddress | null {
         const from = calling || previousRun?.address
@@ -354,14 +322,12 @@ export default class Thread {
     }
 
     /**
-     * Drives the coroutine to completion. An `:await()` suspends the wasm stack inside the resume
-     * and continues there once its promise settles, so the only thing that brings control back here
-     * before the end is a host yield.
+     * An `:await()` suspends the wasm stack inside the resume and continues there, so control comes
+     * back here before the end only on a host yield.
      */
     private async drive(argCount: number, options?: LuaRunOptions): Promise<MultiReturn> {
         const module = this.module
-        // A slot of its own rather than the shared scratch one: a resume that suspended reports its
-        // count long after it was entered, by when other runs have been through the shared slot.
+        // Not the shared scratch slot: a suspended resume writes its count after other runs reused it.
         const nresPointer = module.emscripten._malloc(PointerSize)
         if (!nresPointer) {
             throw new Error('failed to allocate the result count slot of an async run')
@@ -381,11 +347,10 @@ export default class Thread {
                 module.writePointer(nresPointer, 0)
                 let pending: Promise<LuaReturn> | LuaReturn
                 try {
-                    // From the coroutine this one is started inside of, if any: see `resume`.
                     pending = module.suspendableResume(this.address, this.nestedIn(calling, previousRun), nextArgs, nresPointer)
                 } finally {
-                    // Restore the caller immediately, not when this suspended run eventually settles:
-                    // a call made while it is parked then reuses the C stack rather than growing past it.
+                    // Restored now, not when a suspended run settles, so calls made while it is parked
+                    // reuse the C stack rather than growing past it.
                     module.activeRun = previousRun
                     module.stackCanSuspend = previousCanSuspend
                     module.callingL = calling
@@ -423,9 +388,8 @@ export default class Thread {
     }
 
     /**
-     * Handles a host yield -- a top level `coroutine.yield`, which is never an await -- and returns
-     * how many values the resume passes back. With a handler those are whatever `onYield` answers
-     * with; without one the yield is a request for the event loop to take a turn.
+     * A host yield is a top-level `coroutine.yield`, never an await. Without `onYield` it gives the
+     * event loop a turn. Returns how many values to resume with.
      */
     private async handleHostYield(resultCount: number, options?: LuaRunOptions): Promise<number> {
         const limit = this.limitReached()
@@ -459,10 +423,8 @@ export default class Thread {
     }
 
     /**
-     * Pushes what a JS function returned onto the stack as Lua results and returns how many: one
-     * per element for a {@link MultiReturn}, else the single value. To JS every call has a value,
-     * so `undefined` is one nil rather than nothing, and `type(map:get(key))` has something to ask
-     * about.
+     * Pushes a JS function's return value as Lua results and returns the count: each element of a
+     * {@link MultiReturn}, else one value. `undefined` is one nil, not nothing, so `type(f())` works.
      */
     public pushReturnValues(value: unknown): number {
         if (value instanceof MultiReturn) {
@@ -480,9 +442,8 @@ export default class Thread {
     }
 
     /**
-     * Makes room for `count` more values on the stack. Lua checks nothing on a push: a C function
-     * starts with {@link LUA_MINSTACK} free slots, and whatever is pushed past the end of the stack
-     * is written over the memory that follows it.
+     * Makes room for `count` more values on the stack. Lua does not bounds-check pushes: past the
+     * guaranteed {@link LUA_MINSTACK} slots they overwrite whatever memory follows.
      */
     public ensureStack(count: number): void {
         if (!this.module.lua_checkstack(this.address, count)) {
@@ -490,10 +451,7 @@ export default class Thread {
         }
     }
 
-    /**
-     * {@link ensureStack} for the arguments of a call about to be pushed, and for what pushing each
-     * of them needs on top. Free for the few arguments nearly every call has.
-     */
+    /** {@link ensureStack} for `count` call arguments plus what pushing them needs; free for small counts. */
     public ensureArgumentStack(count: number): void {
         if (count > UNCHECKED_PUSHES) {
             this.ensureStack(count + LUA_MINSTACK)
@@ -501,9 +459,9 @@ export default class Thread {
     }
 
     /**
-     * Raises `error`, what a JS function threw or a promise was rejected with, in this coroutine,
-     * which is the one running. A {@link LuaError} goes back as the value it was raised with, and
-     * is remembered for the run it ends to continue its traceback from: see {@link assertOk}.
+     * Raises `error` (thrown by a JS function or a rejected promise) in this running coroutine. A
+     * {@link LuaError} is raised as its original value and remembered so the traceback of the run
+     * it ends continues from it: see {@link assertOk}.
      */
     public raise(error: unknown): number {
         const module = this.module
@@ -513,14 +471,14 @@ export default class Thread {
     }
 
     /**
-     * The synchronous counterpart of {@link run}, which nothing can suspend. Started from inside
-     * another run it stays within that one's limits too.
+     * Synchronous {@link run}; nothing can suspend it. Started inside another run, it also stays
+     * within that run's limits.
      */
     public runSync(argCount = 0, options?: LuaRunOptions): MultiReturn {
         this.assertNotClosed()
         const restore = this.enterRun(options, true)
         try {
-            const base = this.getTop() - argCount - 1 // The 1 is for the function to run
+            const base = this.getTop() - argCount - 1
             this.pcall(argCount)
             return this.getStackValues(base)
         } finally {
@@ -554,18 +512,14 @@ export default class Thread {
                 restore()
             }
         } finally {
-            // The results have been read, and an error leaves its value behind: either way nothing
-            // of this call stays on the stack. A function that closed the state left none to rewind.
+            // A function that closed the state left no stack to rewind.
             if (!this.isClosed()) {
                 this.setTop(base)
             }
         }
     }
 
-    /**
-     * Pushes the global `name` and returns its type. A metatable on the globals table is script
-     * code, and what its `__index` raises is thrown here as the error it is.
-     */
+    /** Pushes the global `name` and returns its type, throwing what an `__index` on the globals table raises. */
     public getGlobal(name: string): LuaType {
         const type = this.module.wasmoon_getglobal(this.address, name)
         if (type < LuaType.None) {
@@ -583,9 +537,8 @@ export default class Thread {
     }
 
     /**
-     * Runs `body` inside a `lua_pcall`, for the Lua API calls that can raise where nothing would
-     * catch it: running out of memory under a cap, most of all. What Lua raises in there is thrown
-     * as a {@link LuaError}, and what `body` throws itself is thrown as it is.
+     * Runs `body` inside a `lua_pcall`, for Lua API calls that can raise with nothing to catch it
+     * (out of memory under a cap). Lua errors are thrown as {@link LuaError}, JS ones as they are.
      */
     protected callProtected(body: () => void): void {
         const status = this.protectedCall(body, 0)
@@ -595,9 +548,8 @@ export default class Thread {
     }
 
     /**
-     * What {@link callProtected} is made of, returning the status with the error value left on top
-     * for the caller. `body` runs as a C function does, on a stack of its own: the top `argCount`
-     * values of this one are popped and are all it sees, at indices 1 and up.
+     * Leaves the error value on top on failure. `body` runs as a C function, on its own stack: the
+     * top `argCount` values are moved there, at indices 1 and up.
      */
     private protectedCall(body: () => void, argCount: number): LuaReturn {
         const { module, address: L } = this
@@ -610,7 +562,7 @@ export default class Thread {
                 if (isEmscriptenUnwind(error)) {
                     throw error
                 }
-                // Kept from crossing the Lua frames in between, which only Lua's own errors unwind.
+                // A JS exception must not unwind the Lua frames in between; only Lua errors may.
                 thrown = { error }
             }
         }
@@ -622,8 +574,7 @@ export default class Thread {
             },
             'ii',
         )
-        // What `body` reaches of the script's code (a __tostring, a finalizer) has this JS frame
-        // under it, so it cannot suspend whatever the caller could.
+        // Script code `body` reaches (a __tostring, a finalizer) has this JS frame under it, so it cannot suspend.
         const previousCanSuspend = module.stackCanSuspend
         module.stackCanSuspend = false
         let status: LuaReturn
@@ -643,7 +594,6 @@ export default class Thread {
         return status
     }
 
-    /** Throws the error a protected call left on top of the stack, and takes it off. */
     protected throwPushedError(status: LuaReturn): never {
         try {
             this.assertOk(status)
@@ -653,12 +603,12 @@ export default class Thread {
         throw new LuaError(status, `Lua Error(${LuaReturn[status]}/${status})`)
     }
 
-    /** A synchronous call, which nothing can suspend: an `:await()` reached through it is an error. */
+    /** Not suspendable: an `:await()` reached through it is an error. */
     private pcall(argCount: number): void {
         const { module, address: L } = this
         this.pendingInterrupt = undefined
-        // A message handler under the function, which is what keeps the traceback: by the time
-        // the call returns its frames are unwound. Left out when the stack has no room for it.
+        // Only a message handler can capture the traceback; the frames are unwound once the call
+        // returns. Skipped when the stack has no room for it.
         const handler = module.lua_checkstack(L, 1) ? this.getTop() - argCount : 0
         if (handler) {
             module.lua_pushcclosure(L, this.tracebackHandlerPointer(), 0)
@@ -691,9 +641,7 @@ export default class Thread {
         // lua_pcall puts the flag back itself, which lua_resume does not.
         this.hookLost = false
         if (handler) {
-            // The results, or the error value, are left as a call without a handler leaves them. A
-            // state the call closed is still there to read them from: it is freed once the JS
-            // stack has unwound.
+            // A state the call closed is only freed once the JS stack unwinds, so this is still safe.
             this.remove(handler)
         }
         if (status !== LuaReturn.Ok) {
@@ -702,9 +650,8 @@ export default class Thread {
     }
 
     /**
-     * The message handler of {@link pcall}: a C function made of JS, which only an error reaches.
-     * It hands what it saw to the call it is the handler of, through the module, and returns the
-     * error value as it was raised.
+     * The message handler of {@link pcall}. Passes what it saw back through the module and returns
+     * the error value unchanged.
      */
     private tracebackHandlerPointer(): number {
         const module = this.module
@@ -716,8 +663,8 @@ export default class Thread {
                     module.pcallRaisedByJs = module.isJsFunctionAt(L, 1)
                     const thread = module.threadFor(L)
                     let traceback: string | undefined
-                    // Protected, since building the traceback can fail for lack of memory, and an
-                    // error in a message handler would take the place of the one being handled.
+                    // Building the traceback can run out of memory, and an error in a message handler
+                    // would replace the one being handled.
                     const status = thread.protectedCall(() => {
                         // One level more, for the function this body runs as.
                         module.luaL_traceback(L, L, null, 2)
@@ -756,9 +703,8 @@ export default class Thread {
     }
 
     /**
-     * Pushes a JS value onto the stack as one Lua value. A primitive has one way to cross; anything
-     * else crosses the way the state's {@link Marshaller} decides, which is where the order of
-     * `copy`, `proxy`, `opaque`, defined types and classes is spelled out.
+     * Pushes a JS value as one Lua value. Non-primitives go through the state's {@link Marshaller},
+     * which defines how `copy`, `proxy`, `opaque`, defined types and classes take precedence.
      */
     public pushValue(value: unknown, cache?: LuaPushCache): void {
         switch (typeof value) {
@@ -766,8 +712,7 @@ export default class Thread {
                 this.module.lua_pushnil(this.address)
                 break
             case 'number':
-                // Only integers JS can represent exactly become Lua integers. Values like 1e300
-                // are integral but far outside int64, and would wrap silently if pushed as one.
+                // 1e300 is integral but would wrap silently as an int64.
                 if (Number.isSafeInteger(value)) {
                     this.module.lua_pushinteger(this.address, value)
                 } else {
@@ -788,7 +733,7 @@ export default class Thread {
                 break
             default:
                 if (value instanceof Thread) {
-                    // Two states share nothing a value could be moved through.
+                    // lua_xmove only works between threads of the same state.
                     if (value.rootThread !== this.rootThread) {
                         throw new TypeError('a coroutine cannot be pushed to another state than its own')
                     }
@@ -803,15 +748,11 @@ export default class Thread {
         }
     }
 
-    /**
-     * Gives the Lua table at `index` a metatable, copied into a table of its own unless it is
-     * wrapped to cross some other way.
-     */
+    /** Sets a metatable on the Lua table at `index`, copied into a table unless wrapped another way. */
     public setMetatable(index: number, metatable: object): void {
         index = this.absIndex(index)
 
-        // Lua has one metatable for all functions, all strings and so on: setting it through one
-        // value would change every other, so only what owns its metatable can be given one.
+        // Non-table types share one metatable per type, so setting it here would change every such value.
         if (this.module.lua_type(this.address, index) !== LuaType.Table) {
             throw new TypeError('only a value copied into a Lua table can be given a metatable')
         }
@@ -825,20 +766,19 @@ export default class Thread {
         this.module.lua_setmetatable(this.address, index)
     }
 
-    /** The name of the metatable of the value at `index`: its `__name`, or undefined without one. */
+    /** The `__name` of the metatable of the value at `index`, or undefined. */
     public getMetatableName(index: number): string | undefined {
         if (!this.module.lua_getmetatable(this.address, index)) {
             return undefined
         }
 
-        // One this state created is known by its address, with no string crossing the boundary.
+        // Looked up by address first, so no string crosses the boundary.
         let name = this.marshaller.owners.get(this.module.lua_topointer(this.address, -1))?.name
         if (name !== undefined) {
             this.pop(1)
             return name
         }
 
-        // Anything else reads __name off the metatable that is still on the stack.
         if (this.module.lua_getfield(this.address, -1, '__name') === LuaType.String) {
             name = this.module.lua_tolstring(this.address, -1, null)
         }
@@ -850,16 +790,13 @@ export default class Thread {
         const type: LuaType = inputType ?? this.module.lua_type(this.address, index)
 
         switch (type) {
-            // A nil is what JS calls undefined: the argument that was not given, the result that
-            // was not returned, the field that is not there. A JS null is the `null` sentinel when
-            // the state injects it, and reads back as null from that.
+            // nil is undefined; JS null only round-trips through the injected `null` sentinel.
             case LuaType.None:
             case LuaType.Nil:
                 return undefined
             case LuaType.Number: {
                 const value = this.module.lua_tonumberx(this.address, index, null)
-                // Only an integer outside the safe range can differ from its double value, so both
-                // safe integers and ordinary floats stay on a single wasm call.
+                // Only an integer outside the safe range differs from its double, so most values need one wasm call.
                 if (
                     (value >= -Number.MAX_SAFE_INTEGER && value <= Number.MAX_SAFE_INTEGER) ||
                     !this.module.lua_isinteger(this.address, index)
@@ -912,9 +849,8 @@ export default class Thread {
     }
 
     /**
-     * Diagnostics the library would otherwise have written straight to the console. Resolved on
-     * every call rather than snapshotted, so clearing a state's handler falls back to the
-     * runtime's rather than straight to the console.
+     * Reports a library diagnostic. Resolved per call, so clearing a state's handler falls back to
+     * the runtime's, then the console.
      */
     public warn(message: string, cause?: unknown): void {
         ;(this.rootThread.onWarn ?? this.module.onWarn ?? defaultWarnHandler)(message, cause)
@@ -926,21 +862,17 @@ export default class Thread {
     }
 
     public isClosed(): boolean {
-        // A thread's parent is always the state, so this is the whole chain rather than one step of
-        // it, and the guard in front of the benchmarked entry points is three field reads.
+        // A thread's parent is always the state, so this covers the whole chain in three field reads.
         return !this.address || this.closed || this.rootThread.closed
     }
 
     /**
-     * Guards the calls that begin a Lua operation. `lua_close` frees the `lua_State` on the wasm
-     * heap, so without this one made afterwards reads and writes memory that has been handed back
-     * to the allocator: it might trap, might return a plausible value, or might corrupt whatever
-     * now owns those bytes.
+     * Guards each call that begins a Lua operation: after `lua_close` the `lua_State` memory is
+     * freed, so any use is a use-after-free.
      *
-     * The rule is one check per operation, none per stack value: the primitives `getTop`, `setTop`,
-     * `pop`, `remove`, `pushValue`, `getValue` and the readers around them stay unguarded so an
-     * extension pays nothing for them, and everything that puts them to work is guarded here. A new
-     * method belongs on one side or the other of that line.
+     * One check per operation, none per stack value: the primitives (`getTop`, `setTop`, `pop`,
+     * `remove`, `pushValue`, `getValue`, ...) stay unguarded so extensions pay nothing, and every
+     * method that puts them to work is guarded. A new method must pick a side.
      */
     public assertNotClosed(): void {
         if (this.isClosed()) {
@@ -949,23 +881,21 @@ export default class Thread {
     }
 
     /**
-     * The value at `index` as `tostring` prints it. A `__tostring` that raises does not get to:
-     * the value then reads as it would without one.
+     * The value at `index` as `tostring` prints it. If its `__tostring` raises, the value reads as
+     * it would without one.
      */
     public indexToString(index: number): string {
         const { module, address: L } = this
-        // Only a __tostring is the script's code. Without one the conversion calls nothing.
+        // Without a __tostring no script code runs, so no protection is needed.
         if (module.luaL_getmetafield(L, index, '__tostring') === LuaType.Nil) {
             const str = module.luaL_tolstring(L, index, null)
-            // Pops the string the conversion pushed
             this.pop()
             return str
         }
-        // The metamethod itself is of no use here, only the value it is on, as the one argument.
         this.pop()
         module.lua_pushvalue(L, index)
-        // A coroutine that died cannot make calls, and its error value is what this is most often
-        // asked about: that one is converted on the state's own thread, which always can.
+        // A dead coroutine cannot make calls, and its error value is the common case here: convert
+        // on the state's own thread instead.
         const caller = module.lua_status(L) > LuaReturn.Yield ? this.rootThread : this
         const callerL = caller.address
         if (caller !== this) {
@@ -985,9 +915,8 @@ export default class Thread {
     }
 
     /**
-     * Runs `body`, which calls the script's code on `thread`, as part of the run this thread
-     * drives: counted against its limits and stopped by them. For what a run that ended in an
-     * error still has to call somewhere else, its own coroutine being dead.
+     * Runs script code on another `thread` under this run's limits, for when this coroutine is
+     * dead but its error still needs converting.
      */
     private underOwnLimits(thread: Thread, body: () => LuaReturn): LuaReturn {
         if (thread === this || this.active === NO_LIMITS) {
@@ -1006,9 +935,8 @@ export default class Thread {
     }
 
     /**
-     * Values holding binary data (`string.dump`, `string.pack`, ciphertext, ...) cannot survive a
-     * round trip through a JS string, so use this and {@link pushStringBytes} for those instead
-     * of getValue/pushValue.
+     * For binary strings (`string.dump`, `string.pack`, ...) that would not survive a JS string;
+     * pair with {@link pushStringBytes}.
      * @returns the bytes, or undefined if the value is neither a string nor a number.
      */
     public getStringBytes(index: number): Uint8Array | undefined {
@@ -1046,14 +974,12 @@ export default class Thread {
     }
 
     /**
-     * Throws the error a failed call or resume left on top of the stack, as a {@link LuaError}
-     * unless it is an interrupt. Without `captured` the traceback is read off this thread, which
-     * is where a coroutine that died keeps the frames it died in; a `lua_pcall` has unwound them
-     * by the time it returns, so {@link pcall} hands over what its message handler saw instead.
+     * Without `captured` the traceback is read off this thread, where a dead coroutine keeps its
+     * frames; `lua_pcall` has unwound them, so {@link pcall} passes what its handler saw instead.
      */
     private fail(result: LuaReturn, captured?: { traceback: string | undefined; raisedByJs: boolean }): never {
         const { module, address: L } = this
-        // Taken whatever this error turns out to be, so that it never outlives the raise that set it.
+        // Cleared whatever this error is, so it never outlives the raise that set it.
         const rethrown = this.rethrown?.deref()
         this.rethrown = undefined
 
@@ -1064,27 +990,22 @@ export default class Thread {
             throw interrupt
         }
 
-        // A coroutine that died has its stack exactly as full as the error left it, and reading
-        // the error, its message and the traceback all push. With no room to grow into, the error
-        // is reported by what can be read of it in place.
+        // Reading the error, its message and the traceback all push. With no room left on a dead
+        // coroutine's stack, report what can be read in place.
         if (!module.lua_checkstack(L, LUA_MINSTACK)) {
             const message = stackTop > 0 && module.lua_type(L, -1) === LuaType.String ? module.lua_tolstring(L, -1, null) : undefined
             throw new LuaError(result, message ?? `Lua Error(${LuaReturn[result]}/${result})`, { luaValue: message })
         }
-        // An interrupt the script caught earlier is not this error. One raised from here on, by
-        // a __tostring that runs into the limits of the run, is.
+        // An interrupt the script caught earlier is not this error; one raised by a __tostring below is.
         this.pendingInterrupt = undefined
 
-        // This is the default message if there's nothing on the stack.
         let luaMessage = `Lua Error(${LuaReturn[result]}/${result})`
         let luaValue: unknown
-        // Whether the value is one only the registry can give back as itself: see below.
         let keep = false
         let raisedTable = false
 
         if (stackTop > 0) {
             if (result === LuaReturn.ErrorMem) {
-                // If there's no memory just do a normal to string.
                 luaMessage = module.lua_tolstring(L, -1, null)
             } else {
                 const type = module.lua_type(L, -1)
@@ -1098,7 +1019,6 @@ export default class Thread {
                     keep = true
                 }
 
-                // Calls __tostring if it exists and pushes onto the stack.
                 luaMessage = this.indexToString(-1)
                 const interrupted = this.pendingInterrupt
                 if (interrupted !== undefined) {
@@ -1108,9 +1028,8 @@ export default class Thread {
             }
         }
 
-        // Not the hook's interrupts, which takePendingInterrupt above has already claimed: this is a
-        // JS function that threw one itself, marshalled back by reference through the extension that
-        // pushed it. Reported as thrown rather than wrapped, the same as one the hook raised.
+        // An interrupt a JS function threw itself, marshalled back by reference: rethrown unwrapped,
+        // like the hook's.
         if (luaValue instanceof LuaInterruptError) {
             throw luaValue
         }
@@ -1120,19 +1039,16 @@ export default class Thread {
         if (result !== LuaReturn.ErrorMem) {
             try {
                 if (captured === undefined) {
-                    // From level 0, the frame the error was raised in: a runtime error has no
-                    // `error` function above the code that failed, the way a call to it does.
+                    // Level 0: a runtime error has no `error` frame above the code that failed.
                     module.luaL_traceback(L, L, null, 0)
                     const text = module.lua_tolstring(L, -1, null)
                     if (text.trim() !== TRACEBACK_HEADER) {
                         traceback = text
                     }
-                    this.pop(1) // pop stack trace.
+                    this.pop(1)
                 }
-                // The frames of a nested call are on the thread it ran on, and all that is left of
-                // them once its error came back into Lua is the traceback of the LuaError it
-                // travelled in. So when this is that same error, still on its way out of the JS
-                // function that raised it again, its traceback goes on from where that one ends.
+                // A nested call's frames survive only in the traceback of the LuaError it raised.
+                // When this is that error, re-raised by a JS function, continue from its traceback.
                 if (
                     rethrown?.traceback !== undefined &&
                     stackTop > 0 &&
@@ -1163,11 +1079,9 @@ export default class Thread {
     }
 
     /**
-     * Whether the value on top of the stack, of `type` and read into JS as `value`, would be another
-     * value pushed back: the ones an error raised again has to take from the registry to be the
-     * same. A table comes back as a copy without its metatable, a coroutine is an address that
-     * nothing keeps alive, a string that is not UTF-8 has lost its bytes, and a number can have
-     * changed between float and integer.
+     * Whether pushing `value` back would give a different value, so a re-raised error must come
+     * from the registry: a table loses its metatable, a coroutine is not kept alive, non-UTF-8
+     * bytes are lost, a number may flip between float and integer.
      */
     private changedByReading(type: LuaType, value: unknown): boolean {
         switch (type) {
@@ -1184,7 +1098,6 @@ export default class Thread {
         }
     }
 
-    /** Whether the value on top of the stack is the one `error` goes back into Lua as. */
     private isRaisedValue(error: LuaError): boolean {
         const { module, address: L } = this
         this.pushValue(error)
@@ -1194,9 +1107,8 @@ export default class Thread {
     }
 
     /**
-     * The interrupt the hook unwound the run with, claimed only when the error being reported is
-     * the token it pushed. A script that pcalled the interrupt away leaves the slot set with the
-     * token nowhere on the stack, so whatever error did surface is still reported as itself.
+     * Claimed only when the error on top is the token: a script that pcalled the interrupt away
+     * leaves the slot set, and the error that did surface must be reported as itself.
      */
     private takePendingInterrupt(stackTop: number): LuaInterruptError | undefined {
         if (this.pendingInterrupt === undefined || stackTop === 0) {
@@ -1213,24 +1125,17 @@ export default class Thread {
     }
 
     /**
-     * Puts this thread under the limits of a run that is about to start on it: the state's, with
-     * `options` over them field by field, where `Infinity` lifts one the state set. Returns what
-     * ends the run, which puts back whatever the thread was under before.
+     * Installs the limits of a run about to start: the state's, overridden field by field by
+     * `options` (`Infinity` lifts one). Returns a function that restores the previous limits.
      *
-     * A `nested` run is one started while another is on the JS stack -- a synchronous call back
-     * into Lua from a function Lua called -- and it runs inside that one: it cannot outlast its
-     * deadline, spends from its instruction budget, and is aborted by its signal. A run that goes
-     * on after its caller returns, as every asynchronous one does, is on its own.
-     *
-     * The budget is shared to the hook's granularity and no finer: instructions are counted a
-     * hook period at a time, so a nested run shorter than one period ends before any of it is
-     * counted. The deadline has no such gap.
+     * A `nested` run (a synchronous call back into Lua from JS that Lua called) stays within the
+     * enclosing run's deadline, instruction budget and signal. Instructions are counted a hook
+     * period at a time, so a nested run shorter than one period is not charged.
      */
     public enterRun(options: LuaLimits | undefined, nested: boolean): () => void {
         const outer = nested ? this.module.activeRun : undefined
         const limits = this.resolveLimits(options, outer)
         const previous = this.active
-        // Nothing to install and nothing installed, which is every run of a state without limits.
         if (limits === undefined && previous === NO_LIMITS) {
             return NO_RESTORE
         }
@@ -1244,8 +1149,7 @@ export default class Thread {
             const used = this.instructionsUsed
             this.active = previous
             this.instructionsUsed = previousUsed
-            // What the nested run executed counts against the run it was made from, or calling
-            // back and forth would be a way around the budget.
+            // Charged to the outer run, or calling back and forth would bypass its budget.
             if (outer !== undefined) {
                 outer.instructionsUsed += used
             }
@@ -1284,9 +1188,8 @@ export default class Thread {
     }
 
     private applyHook(): void {
-        // The restore that `enterRun` hands back runs in a finally, so it reaches here after
-        // a state closed midway through its own run. Returning rather than throwing, because that
-        // finally must not replace whatever error is already on its way out.
+        // Reached from enterRun's restore in a finally after the state closed mid-run: throwing
+        // would replace the error already on its way out.
         if (this.isClosed()) {
             return
         }
@@ -1316,8 +1219,7 @@ export default class Thread {
                         if (hookL === run.address) {
                             run.hookLost = true
                         }
-                        // A limit that was reached stays reached, so this comes back for as long as
-                        // the script catches it. The second time around it stops waiting a period.
+                        // A reached limit stays reached; once a script has caught it, fire every instruction.
                         const limits = run.active
                         if (limits.interrupted) {
                             const pointer = run.limitHookPointer()
@@ -1362,10 +1264,7 @@ export default class Thread {
         }
     }
 
-    /**
-     * `lua_absindex` is the identity for an index that is already absolute, so the common case
-     * skips the call into wasm.
-     */
+    /** Skips the wasm call for indices that are already absolute. */
     private absIndex(index: number): number {
         return index > 0 ? index : this.module.lua_absindex(this.address, index)
     }

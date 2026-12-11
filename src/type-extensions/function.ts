@@ -8,19 +8,16 @@ import { reportIfUnobserved, SUSPEND } from '../async.js'
 
 export type FunctionType = (...args: any[]) => Promise<any> | any
 
-/** A Lua function as JS sees it, carrying the registry reference of the function it calls. */
+/** Carries the registry reference of its Lua function under the state's `luaFunction` symbol. */
 type LuaFunction = FunctionType & Record<symbol, number | undefined>
 
-/** The parts of the state's options that bear on calling a Lua function. */
 export interface FunctionCallOptions {
     onAsyncError?: ((error: unknown) => void) | undefined
 }
 
 /**
- * What `async(fn)` returns, as a chunk that takes the JS function starting the run and gives back
- * the function doing the wrapping. The wrapper declares as many parameters as `fn` does, so that it
- * reads as `fn` to whatever counts them: Express tells an error handler by its four. Calling it is
- * no different for that, since a parameter left out is a nil to `fn` either way.
+ * The wrapper `async(fn)` returns declares as many parameters as `fn`, so whatever counts them sees
+ * `fn`'s arity: Express tells an error handler by its four.
  */
 const asyncSource = (parameterCount: number): string => {
     const parameters = Array.from({ length: parameterCount }, (_, index) => `a${index + 1}, `).join('')
@@ -29,15 +26,14 @@ return function(fn)
     return function(${parameters}...) return start(fn, ${parameters}...) end
 end`
 }
-/** Past this a wrapper is left taking `...` alone: it and its call both have to fit in 255 registers. */
+/** Past this the wrapper takes `...` alone: it and its call both have to fit in 255 registers. */
 const MAX_ASYNC_PARAMETERS = 100
 
 const UPVALUE_INDEX = LUA_REGISTRYINDEX - 1
 
-/** What it answers with to have the stack suspended on the promise an `:await()` stashed. */
+/** Tells the C trampoline to suspend the stack on the promise an `:await()` stashed. */
 const SUSPENDED = -1
 
-/** The weak reference to the JS side of a Lua function, with the registry reference that side holds. */
 class WrapperReference extends WeakRef<LuaFunction> {
     public constructor(
         wrapper: LuaFunction,
@@ -49,10 +45,9 @@ class WrapperReference extends WeakRef<LuaFunction> {
 
 export class FunctionTypeExtension extends TypeExtension<FunctionType> {
     /**
-     * The JS side of each Lua function that JS still holds, by the address of the function, so
-     * that reading a function twice gives the one wrapper: `emitter.off(name, listener)` and a
-     * `Set` of callbacks go by identity. The wrapper holds the registry reference that keeps its
-     * function alive, so for as long as an entry is here its address cannot be another function's.
+     * So reading a function twice gives the same wrapper: `emitter.off(name, listener)` and a `Set`
+     * of callbacks go by identity. The wrapper's registry reference keeps its function alive, so
+     * an address here cannot be reused by another function.
      */
     private readonly wrappers = new Map<LuaAddress, WrapperReference>()
     private readonly functionRegistry = new FinalizationRegistry((pointer: LuaAddress) => {
@@ -65,18 +60,14 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
         }
     })
     /**
-     * Keys the registry reference on each Lua function handed to JS, which is how {@link async}
-     * finds the function to run. A symbol of this state's own, so another state's function does not
-     * answer to it, and a property rather than a WeakMap entry, which was slower to create.
+     * A symbol of this state's own, so another state's function does not answer to it; a property
+     * because a WeakMap entry was slower to create.
      */
     private readonly luaFunction = Symbol('wasmoon.luaFunction')
 
     private functionWrapper = 0
     private callbackContext: Thread | undefined
-    /**
-     * One call thread kept ready instead of a `lua_newthread` per call, created on first use so
-     * states that never call Lua functions from JS pay nothing for it.
-     */
+    /** Reused instead of a `lua_newthread` per call; created on first use. */
     private pooledCallThread: Thread | undefined
     private pooledCallReference = 0
     private pooledCallThreadInUse = false
@@ -85,25 +76,21 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
     public constructor(state: LuaState, options: FunctionCallOptions = {}) {
         super(state, 'js_function')
         this.onAsyncError = options.onAsyncError
-        // Nothing but the box's own __gc: deferred until the first JS function is pushed.
         this.deferMetatable(() => ({}))
     }
 
-    /** The proxy method the function at `index` was pushed for, if it was pushed for one. */
     public methodAt(L: LuaAddress, index: number): BoundMethod | undefined {
         const reference = this.jsFunctionAt(L, index)
         return reference instanceof BoundMethod ? reference : undefined
     }
 
-    /** What the function at `index` was pushed for, if a JS value was pushed as it. */
     private jsFunctionAt(L: LuaAddress, index: number): unknown {
         const module = this.state.module
         if (!module.jsFunctionCFunction || module.lua_tocfunction(L, index) !== module.jsFunctionCFunction) {
             return undefined
         }
         module.lua_getupvalue(L, index, 1)
-        // The debug library can put anything in the upvalue of a C function, and only a userdata
-        // is read as the box.
+        // The debug library can put anything in a C function's upvalue.
         const reference = module.lua_type(L, -1) === LuaType.Userdata ? module.getReferenceBox(L, -1) : undefined
         module.lua_pop(L, 1)
         return reference
@@ -128,17 +115,15 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
             'js_function',
             () => (calledL: LuaAddress) => {
                 const calledThread = module.threadFor(calledL)
-                // The upvalue is always the userdata a push closed this wrapper over, so the
-                // metatable check luaL_checkudata does is skipped on the common path.
+                // Only a push closes this over its upvalue, so luaL_checkudata is skipped on the common path.
                 const reference = module.getReferenceBox(calledL, UPVALUE_INDEX)
                 const argsQuantity = module.lua_gettop(calledL)
 
-                // From here on there is a JS frame on the wasm stack, which nothing reached through
-                // it can suspend: not the function itself calling back into Lua, and not the
-                // script's code that marshalling can run, a finalizer or a metamethod. A raw
-                // function is left to say so itself, since `:await()` is one.
+                // A JS frame is now on the wasm stack, so nothing reached through it can suspend: the
+                // function calling back into Lua, or script code marshalling runs (finalizers,
+                // metamethods). A raw function decides for itself, since `:await()` is one.
                 const canSuspend = module.stackCanSuspend
-                // And whatever it calls back into Lua is nested in this coroutine.
+                // Whatever it calls back into Lua is nested in this coroutine.
                 const calling = module.callingL
                 module.callingL = calledL
                 try {
@@ -156,7 +141,7 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
                         const args = []
                         for (let i = 1; i <= argsQuantity; i++) {
                             const value = calledThread.getValue(i)
-                            // The receiver of a `:` call. The method is called on `self` either way.
+                            // Drops the receiver of a `:` call; the method is called on `self` either way.
                             if (i !== 1 || value !== self) {
                                 args.push(value)
                             }
@@ -215,9 +200,8 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
     }
 
     /**
-     * Gives a call thread back. One whose call failed still has the to-be-closed variables the
-     * error left pending, which are closed here, while the limits of the call still hold for the
-     * `__close` handlers that takes.
+     * A failed call leaves to-be-closed variables pending; they are closed here, while the call's
+     * limits still hold for their `__close` handlers.
      */
     private releaseCallThread(callThread: Thread, failed: boolean): void {
         if (this.state.isClosed()) {
@@ -247,9 +231,8 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
     }
 
     public push(thread: Thread, referent: FunctionType | LuaMarshalled<FunctionType>): void {
-        // The JS side of one of this state's own Lua functions is that function again. Only the
-        // wrapper itself: a Proxy around it answers to the symbol too, and so does a function the
-        // properties were copied to, and those are JS functions with something of their own to do.
+        // A wrapper of this state's own Lua function pushes that function. Only the wrapper itself:
+        // a Proxy around it or a function its properties were copied to answer to the symbol too.
         const func = (referent as LuaFunction)[this.luaFunction]
         if (func !== undefined) {
             const { module, address: L } = thread
@@ -274,8 +257,7 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
             return known
         }
 
-        // A JS function that Lua hands back is the function it was. So is a method a proxy handed
-        // out, which is the function it was read off as, and which JS can construct.
+        // A proxy method reads back as the unbound function, which JS can construct.
         const reference = this.jsFunctionAt(L, index)
         if (typeof reference === 'function') {
             return reference as FunctionType
@@ -285,29 +267,25 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
         }
 
         if (entry !== undefined) {
-            // The wrapper is gone and its finalizer has yet to run: the reference it held is
-            // released here, and that finalizer finds the entry taken.
+            // The wrapper is gone but its finalizer has yet to run: release its reference here, and
+            // the finalizer finds the entry taken.
             this.unref(entry.func)
         }
-        // A reference to the function, which is what keeps it alive for as long as JS can call it,
-        // and the number of parameters it declares.
         module.lua_pushvalue(L, index)
         const func = module.luaL_ref(L, LUA_REGISTRYINDEX)
-        // A value that is only callable, through a __call, declares none.
+        // A value callable only through __call declares none.
         const parameterCount = module.lua_type(L, index) === LuaType.Function ? module.parameterCount(L, index) : 0
 
         const jsFunc = (...args: any[]): any => {
             this.assertCallable()
 
-            // A call can leave its thread in an inconsistent state, so each one gets a thread that
-            // is either fresh or has been reset since the last call.
+            // A call can leave its thread inconsistent, so each gets a fresh or reset one.
             const callThread = this.acquireCallThread()
             // A call is a run: under the state's limits, and inside those of the run that made it.
             const leaveRun = callThread.enterRun(undefined, true)
             let result: unknown
             try {
-                // Spelled out rather than shared with async through a helper: this is the call
-                // the interop benchmarks measure, and the extra frame showed up in them.
+                // Not shared with async through a helper: the extra frame showed up in the interop benchmarks.
                 const internalType = callThread.module.lua_rawgeti(callThread.address, LUA_REGISTRYINDEX, func)
                 if (internalType !== LuaType.Function) {
                     this.assertHasCallMetamethod(callThread, internalType)
@@ -318,17 +296,16 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
                     callThread.pushValue(args[i])
                 }
 
-                // Resumed rather than pcalled, which costs the same and reports a yield as a status
-                // this can name, instead of as Lua's error about yielding outside a coroutine.
+                // Resumed rather than pcalled: same cost, and a yield comes back as a status instead
+                // of Lua's error about yielding outside a coroutine.
                 const resumed = callThread.resume(args.length)
                 if (resumed.result === LuaReturn.Yield) {
                     throw new Error('cannot yield in a Lua function called synchronously from JS, wrap it with state.async to let it')
                 }
                 callThread.assertOk(resumed.result)
-                // A function that returned nothing returned what one in JS does.
                 result = resumed.resultCount >= 1 ? callThread.getValue(1) : undefined
             } catch (err) {
-                // The thread first, which runs what the error left to close under this run.
+                // The thread first, so what the error left to close runs under this run.
                 this.releaseCallThread(callThread, true)
                 leaveRun()
                 throw err
@@ -340,8 +317,7 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
 
         ;(jsFunc as LuaFunction)[this.luaFunction] = func
         if (parameterCount > 0) {
-            // What `length` is to a JS function, and what an API that counts the parameters of a
-            // callback goes by: Express tells an error handler from a middleware that way.
+            // For APIs that count a callback's parameters, like Express.
             Object.defineProperty(jsFunc, 'length', { value: parameterCount, configurable: true })
         }
         this.wrappers.set(pointer, new WrapperReference(jsFunc as LuaFunction, func))
@@ -360,8 +336,7 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
         }
         const run = (...args: unknown[]): Promise<unknown> =>
             this.runCall((thread) => {
-                // Read off the function on every call rather than once above: holding on to it is
-                // what keeps its registry reference from being released.
+                // Read on every call, not captured: holding `jsFunc` is what keeps its reference alive.
                 const func = (jsFunc as LuaFunction)[this.luaFunction]!
                 const internalType = thread.module.lua_rawgeti(thread.address, LUA_REGISTRYINDEX, func)
                 if (internalType !== LuaType.Function) {
@@ -374,17 +349,15 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
                 return args.length
             }, options)
         if (jsFunc.length > 0) {
-            // The asynchronous function takes what the synchronous one does.
             Object.defineProperty(run, 'length', { value: jsFunc.length, configurable: true })
         }
         return run
     }
 
     /**
-     * Defines the Lua global `async`. What `async(fn)` returns is a Lua closure over `fn`, built by
-     * {@link asyncSource}, rather than a JS function holding it: that way nothing has to be
-     * collected across the two heaps, and the arguments of a call move from one Lua stack to
-     * another without ever becoming JS values.
+     * `async(fn)` returns a Lua closure over `fn` rather than a JS function holding it, so nothing
+     * has to be collected across the two heaps, and the arguments move between Lua stacks without
+     * becoming JS values.
      */
     public injectAsync(): void {
         const { state } = this
@@ -400,9 +373,7 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
             caller.pushValue(onAsyncError ? reportIfUnobserved(run, onAsyncError) : run)
             return 1
         })
-        // Compiled by the first call rather than for every state that injects it, most of which
-        // never make one: loading it up front cost a quarter of creating the state. One for each
-        // number of parameters a wrapped function has declared so far.
+        // Compiled on first use, since up front it cost a quarter of creating a state. One per parameter count.
         const wraps = new Map<number, number>()
 
         state.set(
@@ -431,10 +402,7 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
         )
     }
 
-    /**
-     * Runs what `prepare` leaves on a new thread -- a function, and as many arguments as it returns
-     * the count of -- as a run of its own, and resolves to its first result.
-     */
+    /** `prepare` pushes a function and its arguments on a new thread and returns the argument count. */
     private runCall(prepare: (thread: Thread) => number, options?: LuaRunOptions): Promise<unknown> {
         if (this.state.isClosed()) {
             return Promise.reject(new Error('cannot call a Lua function after its state has been closed'))
@@ -448,7 +416,6 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
         }
     }
 
-    /** Throws unless the non-function on top of the stack, a value of `type`, can be called anyway. */
     private assertHasCallMetamethod(thread: Thread, type: LuaType): void {
         const callMetafieldType = thread.module.luaL_getmetafield(thread.address, -1, '__call')
         thread.pop()

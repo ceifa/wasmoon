@@ -11,8 +11,8 @@ const DIST_DIR = fileURLToPath(new URL('../dist', import.meta.url))
 const WASM_FILE = join(DIST_DIR, 'glue.wasm')
 
 /**
- * Consumers bundle us through a minifier, so anything in the published bundle that depends on a name
- * surviving breaks in their build and not in ours. These run it against a minified copy.
+ * Consumers bundle us through a minifier, so anything that depends on a name surviving breaks their
+ * build and not ours. These run against a minified copy.
  */
 describe('Bundling', () => {
     let tempDir
@@ -26,8 +26,7 @@ describe('Bundling', () => {
             input: join(DIST_DIR, 'index.js'),
             external: ['node:module'],
         })
-        // A directory rather than a single file, because each glue stays a chunk of its own --
-        // which is also how a consumer has to bundle us when they target Node.
+        // A directory, because each glue stays its own chunk, as when a consumer bundles us for Node.
         await bundle.write({
             dir: tempDir,
             entryFileNames: 'index.js',
@@ -52,9 +51,8 @@ describe('Bundling', () => {
     }
 
     it('the published Node-only glues are the ones the browser field stubs out', async () => {
-        // The names live in three places that nothing else connects: rolldown's chunkFileNames, the
-        // `browser` field, and the imports in module.ts. A rename in one of them would either ship
-        // a node-only glue into browser bundles or break Node features, both of them quietly.
+        // The names live in rolldown's chunkFileNames, the `browser` field and module.ts's imports; a
+        // rename in one quietly ships a node-only glue to browsers or breaks Node features.
         const pkg = JSON.parse(await readFile(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'))
         const stubbed = Object.keys(pkg.browser)
             .filter((key) => key.includes('glue'))
@@ -67,7 +65,6 @@ describe('Bundling', () => {
             expect(join(DIST_DIR, key.replace('./dist/', ''))).to.satisfy(existsSync)
             expect(index).to.include(key.replace('./dist/', './'))
         }
-        // Browser glues must stay free of Node builtins and NODEFS.
         for (const webGlue of ['glue-memory.js', 'glue-none.js']) {
             const code = await readFile(join(DIST_DIR, webGlue), 'utf8')
             expect(code).to.not.include('node:module')

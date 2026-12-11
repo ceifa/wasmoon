@@ -1,8 +1,8 @@
 import type MultiReturn from './multireturn.js'
 
 /**
- * An address in the wasm heap: a `lua_State`, or the storage behind a Lua value. Emscripten
- * function pointers are table indices rather than addresses, so those stay plain numbers.
+ * An address in the wasm heap, such as a `lua_State`. Emscripten function pointers are table
+ * indices, not addresses, so those stay plain numbers.
  */
 export type LuaAddress = number
 
@@ -20,9 +20,8 @@ export const defaultWarnHandler: LuaWarnHandler = (message, cause) => {
 export type LuaLibName = 'base' | 'package' | 'coroutine' | 'debug' | 'io' | 'math' | 'os' | 'string' | 'table' | 'utf8'
 
 /**
- * Mirrors the `LUA_*K` bitmask in `lualib.h`. These are transcribed rather than derived, so
- * initialization.test.js opens each library alone and checks the global it installs, to catch a
- * reordering on a Lua version bump.
+ * Mirrors the `LUA_*K` bitmask in `lualib.h`. Transcribed by hand, so initialization.test.js checks
+ * each bit against the global it installs to catch a reordering on a Lua version bump.
  */
 export const LUA_LIB_BITS: Record<LuaLibName, number> = {
     base: 1,
@@ -62,10 +61,7 @@ export function resolveLibraryMask(libs: LuaLibName[] | boolean | undefined): nu
 export type LuaLoadMode = 't' | 'bt'
 
 export interface LuaMemoryOptions {
-    /**
-     * Installs a custom allocator so memory can be measured through `state.memory`, which is
-     * undefined on a state that has neither this nor `max`.
-     */
+    /** Installs a tracing allocator so `state.memory` is available; without this or `max` it is undefined. */
     trace?: boolean | undefined
     /** Maximum bytes the state may allocate. Implies `trace`, since the allocator enforces it. */
     max?: number | undefined
@@ -76,12 +72,9 @@ export interface LuaMemoryOptions {
  * or `doFile`, a call of a Lua function, and the runs that `state.async`, Lua's `async` and a
  * promise reaction start.
  *
- * The same three fields everywhere a limit can be given: as `limits` when creating a state and as
- * `state.limits` afterwards, where they are what every run starts under, and in the options of a
- * single run, where each one given replaces the state's -- `Infinity` to lift it.
- *
- * A run made from inside another, by a JS function that Lua called calling back into Lua, stays
- * within the outer one's limits as well as its own.
+ * As `limits` on a state (or `state.limits`) these are what every run starts under; in a single
+ * run's options each field given replaces the state's, with `Infinity` lifting it. A run nested in
+ * another through a JS callback also stays within the outer run's limits.
  */
 export interface LuaLimits {
     /** Milliseconds the run may take, awaits included. */
@@ -89,12 +82,12 @@ export interface LuaLimits {
     /** Instructions the run may execute. */
     maxInstructions?: number | undefined
     /**
-     * Interrupts the run when the signal aborts.
+     * Interrupts the run when the signal aborts, including pending awaits and onYield handlers,
+     * without waiting for their promises to settle.
      *
-     * Interrupts parked awaits and onYield handlers without waiting for their promises to settle.
-     * A signal cannot fire while the event loop is blocked, so a timer cannot abort a tight Lua
-     * loop without async steps; use `timeout` or `maxInstructions` for those. Repeated awaits
-     * periodically give timers a turn, and a top level `coroutine.yield` without a handler always does.
+     * A signal cannot fire while the event loop is blocked, so a timer cannot abort a tight Lua loop
+     * without async steps; use `timeout` or `maxInstructions` for those. Repeated awaits give timers
+     * a turn periodically, and a top level `coroutine.yield` without a handler always does.
      */
     signal?: AbortSignal | undefined
 }
@@ -123,12 +116,12 @@ export interface CreateStateOptions {
      */
     libs?: LuaLibName[] | boolean | undefined
     /**
-     * How an object crosses into Lua when nothing says otherwise: `'proxy'` (the default) keeps
-     * its identity and exposes its members, `'copy'` marshals it into a plain Lua table.
+     * How an object crosses into Lua by default: `'proxy'` (the default) keeps its identity and
+     * exposes its members, `'copy'` marshals it into a plain Lua table.
      *
-     * `copy(value)`, `proxy(value)` and `opaque(value)` say otherwise for one value, and
-     * `defineClass` and `defineType` for every value of a kind. With `'copy'` those are the only
-     * ways Lua gets to reach into a JS object, which is what a state running untrusted code wants.
+     * `copy`, `proxy` and `opaque` override this for one value, `defineClass` and `defineType` for a
+     * kind of value. With `'copy'` those are the only ways Lua can reach into a JS object, which is
+     * what a state running untrusted code wants.
      */
     objects?: 'proxy' | 'copy' | undefined
     /**
@@ -136,17 +129,16 @@ export interface CreateStateOptions {
      * individually:
      *
      * - `Promise`: `Promise.create`, `Promise.all` and `Promise.resolve`.
-     * - `async`: `async(fn)` returns a function that runs `fn` as a run of its own and gives back
-     *   a promise of its first result, so that it can `:await()` whoever calls it.
+     * - `async`: `async(fn)` returns a function that runs `fn` as a run of its own and returns a
+     *   promise of its first result, so `fn` can `:await()` whoever calls it.
      * - `Error`: `Error.create`.
      * - `null`: a sentinel that a JS `null` is marshalled as instead of `nil`. It is truthy in Lua.
      */
     inject?: LuaInjectName[] | boolean | undefined
     /**
-     * Called with the error of a function started through Lua's `async` when nothing was waiting
-     * on the promise it returned: a callback a JS API called and forgot about, say. Without a
-     * handler such a failure is an unhandled promise rejection, which is the host's to deal with
-     * and by default ends a Node process.
+     * Called with the error of a function started through Lua's `async` when nothing awaited the
+     * promise it returned, such as a callback a JS API fired and forgot. Without a handler it is
+     * an unhandled promise rejection, which by default ends a Node process.
      */
     onAsyncError?: ((error: unknown) => void) | undefined
     memory?: LuaMemoryOptions | undefined
@@ -160,19 +152,18 @@ export interface CreateStateOptions {
 /** The limits of one run, each replacing the state's, and what to do when it yields. */
 export interface LuaRunOptions extends LuaLimits {
     /**
-     * Called with the values of a top level `coroutine.yield`. Its return
-     * becomes the result of that yield when the run resumes; a returned promise is awaited first, a
-     * `LuaMultiReturn` becomes several values, and `undefined` resumes with none. Without a handler
-     * such a yield gives the event loop a turn and resumes with nothing.
+     * Called with the values of a top level `coroutine.yield`. Its return becomes the result of
+     * that yield: a promise is awaited first, a `LuaMultiReturn` becomes several values, and
+     * `undefined` resumes with none. Without a handler such a yield gives the event loop a turn and
+     * resumes with nothing.
      */
     onYield?: ((values: MultiReturn) => unknown | Promise<unknown>) | undefined
 }
 
 export interface LuaLoadOptions {
     /**
-     * Defaults to `'t'`. Lua does not verify the consistency of binary chunks, so accepting
-     * bytecode from an untrusted source is a memory safety hole rather than a sandbox escape.
-     * Only widen this for chunks you produced yourself.
+     * Defaults to `'t'`. Lua does not verify binary chunks, so untrusted bytecode is a memory
+     * safety hole. Only allow `'bt'` for chunks you produced yourself.
      */
     mode?: LuaLoadMode | undefined
     /** Chunk name used in error messages and tracebacks. */
@@ -191,9 +182,9 @@ export interface LuaClassOptions<T = any> {
      */
     name?: string | undefined
     /**
-     * The only members Lua can reach on an instance -- methods, fields and accessors alike, with
-     * everything else reading as nil and refusing assignment. Without it every member is
-     * reachable, inherited ones included.
+     * The only members (methods, fields and accessors) Lua can reach on an instance; anything else
+     * reads as nil and refuses assignment. Without it every member is reachable, inherited ones
+     * included.
      */
     members?: readonly (keyof T & string)[] | undefined
     /**
@@ -223,17 +214,15 @@ export interface LuaTypeDefinition<T = any> {
      */
     metatable?: Record<string, unknown> | undefined
     /**
-     * What to push in place of the value: anything that can cross into Lua, wrapped in `copy` and
-     * the like if need be. Returning the value itself declines it, leaving it to whatever would
-     * have handled it otherwise.
-     *
-     * Without this the value crosses by reference, as a userdata that reads back as itself.
+     * What to push in place of the value, wrapped in `copy` and the like if need be. Returning the
+     * value itself declines it, leaving it to whatever would have handled it otherwise. Without
+     * this the value crosses by reference, as a userdata that reads back as itself.
      */
     toLua?: ((value: T) => unknown) | undefined
     /**
-     * Turns a Lua table of this type back into a JS value, given the object or array the table
-     * reads as. A table is of this type when `toLua` produced it, or when Lua code gave it a
-     * metatable whose `__name` is this type's name.
+     * Turns a Lua table of this type, given as the object or array it reads as, back into a JS
+     * value. A table is of this type when `toLua` produced it or its metatable's `__name` is this
+     * type's name.
      */
     fromLua?: ((value: any) => T) | undefined
 }
@@ -253,10 +242,7 @@ export interface LuaResumeResult {
     resultCount: number
 }
 
-/**
- * Memo threaded through a recursive read, keyed by the address of the Lua value, so a cyclic table
- * produces a cyclic JS object instead of recursing forever.
- */
+/** Keyed by Lua value address, so a cyclic table reads as a cyclic JS object instead of recursing forever. */
 export type LuaGetCache = Map<number, unknown>
 
 /** The mirror of {@link LuaGetCache}, holding a registry reference to anchor each pushed value. */
@@ -281,7 +267,6 @@ export enum LuaType {
     Thread = 8,
 }
 
-/** The `what` argument of `lua_gc`. */
 export enum LuaGcWhat {
     Stop = 0,
     Restart = 1,
@@ -321,8 +306,8 @@ export enum LuaEventMasks {
 }
 
 /**
- * An error raised by Lua itself. The pieces are kept apart rather than flattened into `message`
- * so callers can match on `code`, re-raise `luaValue`, or render the traceback separately.
+ * An error raised by Lua. The pieces are kept apart rather than flattened into `message` so callers
+ * can match on `code`, re-raise `luaValue`, or render the traceback separately.
  */
 export class LuaError extends Error {
     public override readonly name: string = 'LuaError'
@@ -345,17 +330,15 @@ export class LuaError extends Error {
             // A JS error that travelled through Lua keeps the stack from where it was thrown.
             this.stack = options.luaValue.stack
         } else if (options.traceback) {
-            // Default logging only prints `stack`, so the traceback still has to be reachable
-            // there even though it is no longer part of the message.
+            // Default logging prints only `stack`, and the traceback is not in the message.
             this.stack = `${this.name}: ${luaMessage}\n${options.traceback}`
         }
     }
 }
 
 /**
- * Raised by the debug hook to unwind a run that hit a limit. These are control flow rather than
- * Lua errors, so they reach the caller unwrapped instead of inside a {@link LuaError}, and a
- * single `catch` covers every way a run can be cut short.
+ * Thrown when a run hits a limit. It reaches the caller as is, not wrapped in a {@link LuaError},
+ * so one `catch` covers every way a run can be cut short.
  */
 export class LuaInterruptError extends Error {
     public override readonly name: string = 'LuaInterruptError'
