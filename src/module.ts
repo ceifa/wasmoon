@@ -194,8 +194,9 @@ function compileWasm(url: string, isNode: boolean, integrity = ''): Promise<WebA
 async function fetchAndCompileWasm(url: string, isNode: boolean, integrity: string): Promise<WebAssembly.Module> {
     // Node's fetch takes no file: URL, and a wasmFile there may be a plain path too.
     if (isNode && !/^(https?|data|blob):/.test(url)) {
-        const { readFile } = nodeBuiltin<typeof import('node:fs/promises')>('node:fs/promises')!
-        return await WebAssembly.compile(await readFile(url.startsWith('file:') ? new URL(url) : url))
+        // Sync on purpose: on a cold start loading node:fs/promises alone costs more than the read.
+        const { readFileSync } = nodeBuiltin<typeof import('node:fs')>('node:fs')!
+        return await WebAssembly.compile(readFileSync(url.startsWith('file:') ? new URL(url) : url))
     }
 
     const response = await fetch(url, { integrity })
