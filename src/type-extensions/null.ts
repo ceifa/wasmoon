@@ -1,7 +1,7 @@
-import type LuaState from '../state'
-import type Thread from '../thread'
-import TypeExtension from '../type-extension'
-import { LUA_REGISTRYINDEX } from '../types'
+import type LuaState from '../state.js'
+import type Thread from '../thread.js'
+import TypeExtension from '../type-extension.js'
+import { LUA_REGISTRYINDEX } from '../types.js'
 
 class NullTypeExtension extends TypeExtension<null> {
     private nullReference: number

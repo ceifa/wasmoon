@@ -10,13 +10,13 @@ declare module '*/glue.js' {
     const initWasmModule: (
         moduleArg?: Partial<Pick<EmscriptenModule, 'printErr'>> & {
             instantiateWasm: (imports: WebAssembly.Imports, receive: (instance: WebAssembly.Instance) => void) => void
-            preRun?: (module: import('./module').LuaEmscriptenModule) => void
+            preRun?: (module: import('./module.js').LuaEmscriptenModule) => void
             // Read by the glue without a filesystem only; see utils/no-filesystem.js.
             stdin?: (() => number | null) | null
             stdout?: ((charCode: number | null) => void) | null
             stderr?: ((charCode: number | null) => void) | null
         },
-    ) => Promise<import('./module').LuaEmscriptenModule>
+    ) => Promise<import('./module.js').LuaEmscriptenModule>
     export default initWasmModule
 }
 

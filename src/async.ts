@@ -1,5 +1,5 @@
-import type Thread from './thread'
-import { type LuaInterruptError, LuaAbortError, LuaTimeoutError } from './types'
+import type Thread from './thread.js'
+import { type LuaInterruptError, LuaAbortError, LuaTimeoutError } from './types.js'
 
 /**
  * setImmediate under Node. In a browser a MessageChannel, because a nested setTimeout is clamped to

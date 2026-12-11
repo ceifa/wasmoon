@@ -1,7 +1,7 @@
-import { canSuspend } from './async'
-import LuaModule, { type EmscriptenFS, type EmscriptenPath, type LuaModuleOptions } from './module'
-import LuaState from './state'
-import type { CreateStateOptions } from './types'
+import { canSuspend } from './async.js'
+import LuaModule, { type EmscriptenFS, type EmscriptenPath, type LuaModuleOptions } from './module.js'
+import LuaState from './state.js'
+import type { CreateStateOptions } from './types.js'
 
 /**
  * One loaded Lua wasm module, and the factory for the states that run on it.
@@ -86,6 +86,15 @@ export default class LuaRuntime {
         } catch {
             return false
         }
+    }
+
+    /**
+     * Writes out what Lua's files still buffer: the pending writes of every file a script has
+     * open, and of stdout and stderr. A file is flushed when it or its state is closed, and under
+     * Node all of them are as the process ends; this is for a host that reads a file in between.
+     */
+    public flush(): void {
+        this.module.flush()
     }
 
     /** Where relative paths resolve from, `/` unless something changed it or `fs` is `'host'`. */

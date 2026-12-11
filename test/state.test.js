@@ -1349,7 +1349,8 @@ describe('State', () => {
       `)
         state.pushValue(null)
         const res = await state.run(1)
-        expect(res).to.deep.equal([null, null, 'nil'])
+        // Without the sentinel a null is a nil, and a nil reads back as undefined.
+        expect(res).to.deep.equal([undefined, undefined, 'nil'])
     })
 
     it('reassigning the null global should not affect pushing null', async () => {

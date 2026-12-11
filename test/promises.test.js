@@ -4,14 +4,17 @@ import { mock } from 'node:test'
 import { LuaMultiReturn } from '../dist/index.js'
 
 describe('Promises', () => {
-    it('keeps an awaited undefined distinct from an empty return list', async () => {
+    it('keeps undefined, returned or awaited, distinct from an empty return list', async () => {
         using state = await getState()
         state.set('nothing', () => undefined)
+        state.set('none', () => LuaMultiReturn.of())
         state.set('pending', Promise.resolve(undefined))
         state.set('empty', Promise.resolve(LuaMultiReturn.of()))
         expect(
             await state.doString(`
-            assert(select('#', nothing()) == 0)
+            assert(select('#', nothing()) == 1)
+            assert(nothing() == nil)
+            assert(select('#', none()) == 0)
             assert(select('#', pending:await()) == 1)
             assert(pending:await() == nil)
             assert(select('#', empty:await()) == 0)

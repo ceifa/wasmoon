@@ -1,7 +1,7 @@
-import { copy, LuaMarshalled } from './marshal'
-import type LuaState from './state'
-import type Thread from './thread'
-import { type LuaAddress, LUA_REGISTRYINDEX, type LuaGetCache, LuaType } from './types'
+import { copy, LuaMarshalled } from './marshal.js'
+import type LuaState from './state.js'
+import type Thread from './thread.js'
+import { type LuaAddress, LUA_REGISTRYINDEX, type LuaGetCache, LuaType } from './types.js'
 
 export interface MetatableOptions {
     /** Fail when the name is taken rather than leave the existing metatable alone. */

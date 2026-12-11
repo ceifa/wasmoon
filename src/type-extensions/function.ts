@@ -1,10 +1,10 @@
-import { BoundMethod, LuaMarshalled, type LuaRawFunction, raw } from '../marshal'
-import type LuaState from '../state'
-import type Thread from '../thread'
-import TypeExtension from '../type-extension'
-import { LUA_REGISTRYINDEX, LuaReturn, type LuaAddress, type LuaRunOptions, LuaType } from '../types'
-import { isEmscriptenUnwind } from '../utils'
-import { reportIfUnobserved, SUSPEND } from '../async'
+import { BoundMethod, LuaMarshalled, type LuaRawFunction, raw } from '../marshal.js'
+import type LuaState from '../state.js'
+import type Thread from '../thread.js'
+import TypeExtension from '../type-extension.js'
+import { LUA_REGISTRYINDEX, LuaReturn, type LuaAddress, type LuaRunOptions, LuaType } from '../types.js'
+import { isEmscriptenUnwind } from '../utils.js'
+import { reportIfUnobserved, SUSPEND } from '../async.js'
 
 export type FunctionType = (...args: any[]) => Promise<any> | any
 
@@ -27,10 +27,36 @@ end`
 
 const UPVALUE_INDEX = LUA_REGISTRYINDEX - 1
 
+/** What the call hook answers with for a function that returned undefined: see src/native/wasmoon.c. */
+const ONE_NIL = -2
+/** What it answers with to have the stack suspended on the promise an `:await()` stashed. */
+const SUSPENDED = -1
+
+/** The weak reference to the JS side of a Lua function, with the registry reference that side holds. */
+class WrapperReference extends WeakRef<LuaFunction> {
+    public constructor(
+        wrapper: LuaFunction,
+        public readonly func: number,
+    ) {
+        super(wrapper)
+    }
+}
+
 export class FunctionTypeExtension extends TypeExtension<FunctionType> {
-    private readonly functionRegistry = new FinalizationRegistry((func: number) => {
-        if (!this.state.isClosed()) {
-            this.state.module.luaL_unref(this.state.address, LUA_REGISTRYINDEX, func)
+    /**
+     * The JS side of each Lua function that JS still holds, by the address of the function, so
+     * that reading a function twice gives the one wrapper: `emitter.off(name, listener)` and a
+     * `Set` of callbacks go by identity. The wrapper holds the registry reference that keeps its
+     * function alive, so for as long as an entry is here its address cannot be another function's.
+     */
+    private readonly wrappers = new Map<LuaAddress, WrapperReference>()
+    private readonly functionRegistry = new FinalizationRegistry((pointer: LuaAddress) => {
+        const entry = this.wrappers.get(pointer)
+        // An entry that is live again belongs to a wrapper made since, which released the
+        // reference of the one this is about when it took its place.
+        if (entry !== undefined && entry.deref() === undefined) {
+            this.wrappers.delete(pointer)
+            this.unref(entry.func)
         }
     })
     /**
@@ -60,14 +86,21 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
 
     /** The proxy method the function at `index` was pushed for, if it was pushed for one. */
     public methodAt(L: LuaAddress, index: number): BoundMethod | undefined {
-        const module = this.state.module
-        if (!module.jsFunctionCFunction || module.lua_tocfunction(L, index) !== module.jsFunctionCFunction) {
-            return undefined
-        }
-        module.lua_getupvalue(L, index, 1)
-        const reference = module.getReferenceBox(L, -1)
-        module.lua_pop(L, 1)
+        const reference = this.jsFunctionAt(L, index)
         return reference instanceof BoundMethod ? reference : undefined
+    }
+
+    /** What the function at `index` was pushed for, if a JS value was pushed as it. */
+    private jsFunctionAt(L: LuaAddress, index: number): unknown {
+        const module = this.state.module
+        const boxed = module.wasmoon_jsfunction_ref(L, index)
+        return boxed ? module.getRef(boxed) : undefined
+    }
+
+    private unref(func: number): void {
+        if (!this.state.isClosed()) {
+            this.state.module.luaL_unref(this.state.address, LUA_REGISTRYINDEX, func)
+        }
     }
 
     private getCallbackContext(): Thread {
@@ -78,7 +111,7 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
         if (this.functionWrapper) {
             return this.functionWrapper
         }
-        const { module, address: L } = this.state
+        const { module } = this.state
         this.functionWrapper = module.sharedFunction(
             'js_function',
             () => (calledL: LuaAddress) => {
@@ -88,21 +121,33 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
                 const reference = module.getReferenceBox(calledL, UPVALUE_INDEX)
                 const argsQuantity = module.lua_gettop(calledL)
 
+                // From here on there is a JS frame on the wasm stack, which nothing reached through
+                // it can suspend: not the function itself calling back into Lua, and not the
+                // script's code that marshalling can run, a finalizer or a metamethod. A raw
+                // function is left to say so itself, since `:await()` is one.
+                const canSuspend = module.stackCanSuspend
+                // And whatever it calls back into Lua is nested in this coroutine.
+                const calling = module.callingL
+                module.callingL = calledL
                 try {
                     let result: unknown
                     if (typeof reference === 'function') {
+                        module.stackCanSuspend = false
                         const args = new Array<unknown>(argsQuantity)
                         for (let i = 0; i < argsQuantity; i++) {
                             args[i] = calledThread.getValue(i + 1)
                         }
                         result = (reference as FunctionType)(...args)
                     } else if (reference instanceof BoundMethod) {
+                        module.stackCanSuspend = false
                         const { self } = reference
                         const args = []
                         for (let i = 1; i <= argsQuantity; i++) {
                             const value = calledThread.getValue(i)
-                            // The receiver of a `:` call. The method is called on `self` either way.
-                            if (i !== 1 || value !== self) {
+                            // The receiver of a `:` call, which is not an argument. Lua is asked how
+                            // the call was written only when it could be one: `set.add(set)` passes
+                            // the same value as `set:add()`, and means something else.
+                            if (i !== 1 || value !== self || module.wasmoon_called_with_dot(calledL)) {
                                 args.push(value)
                             }
                         }
@@ -110,7 +155,7 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
                     } else if (reference instanceof LuaMarshalled && reference.as === 'raw') {
                         const count = (reference.target as LuaRawFunction)(calledThread, argsQuantity) as unknown
                         if (count === SUSPEND) {
-                            return -1
+                            return SUSPENDED
                         }
                         if (!Number.isInteger(count) || (count as number) < 0) {
                             throw new TypeError('a raw function has to return the number of values it pushed')
@@ -122,23 +167,19 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
                         throw new Error('a js_function upvalue does not hold a function reference')
                     }
 
-                    return calledThread.pushReturnValues(result)
+                    return result === undefined ? ONE_NIL : calledThread.pushReturnValues(result)
                 } catch (err) {
                     if (isEmscriptenUnwind(err)) {
                         throw err
                     }
-                    calledThread.pushValue(err)
-                    return module.lua_error(calledL)
+                    return calledThread.raise(err)
+                } finally {
+                    module.stackCanSuspend = canSuspend
+                    module.callingL = calling
                 }
             },
             'ii',
         )
-        if (!module.jsFunctionCFunction) {
-            module.lua_pushnil(L)
-            module.wasmoon_push_jsfunction(L, this.functionWrapper)
-            module.jsFunctionCFunction = module.lua_tocfunction(L, -1)
-            module.lua_pop(L, 1)
-        }
         return this.functionWrapper
     }
 
@@ -157,38 +198,51 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
         return this.pooledCallThread
     }
 
+    /**
+     * Gives a call thread back. One whose call failed still has the to-be-closed variables the
+     * error left pending, which are closed here, while the limits of the call still hold for the
+     * `__close` handlers that takes.
+     */
     private releaseCallThread(callThread: Thread, failed: boolean): void {
         if (this.state.isClosed()) {
             this.pooledCallThreadInUse = false
             return
         }
+        if (failed) {
+            callThread.closeThread()
+        }
         if (callThread !== this.pooledCallThread) {
-            if (failed) {
-                // What the pooled thread gets below: the to-be-closed variables the error left pending.
-                this.state.module.lua_resetthread(callThread.address)
-            }
             callThread.close()
             this.callbackContext!.pop()
             return
         }
 
-        if (failed) {
-            this.state.module.lua_resetthread(callThread.address)
-            if (callThread.hookLost) {
-                const retiredReference = this.pooledCallReference
-                this.pooledCallThread = undefined
-                this.pooledCallReference = 0
-                this.pooledCallThreadInUse = false
-                callThread.close()
-                this.state.module.luaL_unref(this.callbackContext!.address, LUA_REGISTRYINDEX, retiredReference)
-                return
-            }
+        if (failed && callThread.hookLost) {
+            const retiredReference = this.pooledCallReference
+            this.pooledCallThread = undefined
+            this.pooledCallReference = 0
+            this.pooledCallThreadInUse = false
+            callThread.close()
+            this.state.module.luaL_unref(this.callbackContext!.address, LUA_REGISTRYINDEX, retiredReference)
+            return
         }
         callThread.setTop(0)
         this.pooledCallThreadInUse = false
     }
 
     public push(thread: Thread, referent: FunctionType | LuaMarshalled<FunctionType>): void {
+        // The JS side of one of this state's own Lua functions is that function again. Only the
+        // wrapper itself: a Proxy around it answers to the symbol too, and so does a function the
+        // properties were copied to, and those are JS functions with something of their own to do.
+        const func = (referent as LuaFunction)[this.luaFunction]
+        if (func !== undefined) {
+            const { module, address: L } = thread
+            module.lua_rawgeti(L, LUA_REGISTRYINDEX, func)
+            if (this.wrappers.get(module.lua_topointer(L, -1))?.deref() === referent) {
+                return
+            }
+            thread.pop()
+        }
         this.ensureFunctionWrapper()
         this.pushReference(thread, referent, this.wrapClosure)
     }
@@ -196,15 +250,33 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
     private readonly wrapClosure = (L: LuaAddress): void => this.state.module.wasmoon_push_jsfunction(L, this.functionWrapper)
 
     public getValue(thread: Thread, index: number): FunctionType {
-        // A method a proxy handed out is the function it was read off as, which JS can construct.
-        const method = this.methodAt(thread.address, index)
-        if (method !== undefined) {
-            return method.target as FunctionType
+        const { module, address: L } = thread
+        const pointer = module.lua_topointer(L, index)
+        const entry = this.wrappers.get(pointer)
+        const known = entry?.deref()
+        if (known !== undefined) {
+            return known
         }
-        // Create a copy of the function
-        thread.module.lua_pushvalue(thread.address, index)
-        // Create a reference to the function which pops it from the stack
-        const func = thread.module.luaL_ref(thread.address, LUA_REGISTRYINDEX)
+
+        // A JS function that Lua hands back is the function it was. So is a method a proxy handed
+        // out, which is the function it was read off as, and which JS can construct.
+        const reference = this.jsFunctionAt(L, index)
+        if (typeof reference === 'function') {
+            return reference as FunctionType
+        }
+        if (reference instanceof BoundMethod) {
+            return reference.target as FunctionType
+        }
+
+        if (entry !== undefined) {
+            // The wrapper is gone and its finalizer has yet to run: the reference it held is
+            // released here, and that finalizer finds the entry taken.
+            this.unref(entry.func)
+        }
+        // A reference to the function, which is what keeps it alive for as long as JS can call it,
+        // and the number of parameters it declares.
+        const func = module.wasmoon_ref_function(L, index, module.resultCountScratch)
+        const parameterCount = module.readPointer(module.resultCountScratch)
 
         const jsFunc = (...args: any[]): any => {
             this.assertCallable()
@@ -223,6 +295,7 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
                     this.assertHasCallMetamethod(callThread, internalType)
                 }
 
+                callThread.ensureArgumentStack(args.length)
                 for (let i = 0; i < args.length; i++) {
                     callThread.pushValue(args[i])
                 }
@@ -234,10 +307,12 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
                     throw new Error('cannot yield in a Lua function called synchronously from JS, wrap it with state.async to let it')
                 }
                 callThread.assertOk(resumed.result)
-                result = resumed.resultCount >= 1 ? callThread.getValue(1) : null
+                // A function that returned nothing returned what one in JS does.
+                result = resumed.resultCount >= 1 ? callThread.getValue(1) : undefined
             } catch (err) {
-                leaveRun()
+                // The thread first, which runs what the error left to close under this run.
                 this.releaseCallThread(callThread, true)
+                leaveRun()
                 throw err
             }
             leaveRun()
@@ -245,8 +320,14 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
             return result
         }
 
-        this.functionRegistry.register(jsFunc, func)
         ;(jsFunc as LuaFunction)[this.luaFunction] = func
+        if (parameterCount > 0) {
+            // What `length` is to a JS function, and what an API that counts the parameters of a
+            // callback goes by: Express tells an error handler from a middleware that way.
+            Object.defineProperty(jsFunc, 'length', { value: parameterCount, configurable: true })
+        }
+        this.wrappers.set(pointer, new WrapperReference(jsFunc as LuaFunction, func))
+        this.functionRegistry.register(jsFunc, pointer)
 
         return jsFunc
     }
@@ -268,6 +349,7 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
                 if (internalType !== LuaType.Function) {
                     this.assertHasCallMetamethod(thread, internalType)
                 }
+                thread.ensureArgumentStack(args.length)
                 for (const arg of args) {
                     thread.pushValue(arg)
                 }
@@ -288,6 +370,7 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
         // Called with the function and then its arguments, which are still on the caller's stack.
         const start = raw((caller, valueCount) => {
             const run = this.runCall((thread) => {
+                thread.ensureArgumentStack(valueCount)
                 module.lua_xmove(caller.address, thread.address, valueCount)
                 return valueCount - 1
             })
@@ -322,15 +405,13 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
 
     /**
      * Runs what `prepare` leaves on a new thread -- a function, and as many arguments as it returns
-     * the count of -- as a run of its own, and resolves to its first result. A function that
-     * returned nil resolves to undefined like one that returned nothing, rather than to the null
-     * that `inject` marshals back into Lua as a sentinel, which is truthy there.
+     * the count of -- as a run of its own, and resolves to its first result.
      */
     private runCall(prepare: (thread: Thread) => number, options?: LuaRunOptions): Promise<unknown> {
         if (this.state.isClosed()) {
             return Promise.reject(new Error('cannot call a Lua function after its state has been closed'))
         }
-        return this.state.runAnchored(prepare, options, true)
+        return this.state.runAnchored(prepare, options)
     }
 
     private assertCallable(): void {

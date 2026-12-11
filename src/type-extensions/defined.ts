@@ -1,7 +1,7 @@
-import type LuaState from '../state'
-import type Thread from '../thread'
-import TypeExtension from '../type-extension'
-import { type LuaGetCache, type LuaPushCache, LuaType, type LuaTypeDefinition } from '../types'
+import type LuaState from '../state.js'
+import type Thread from '../thread.js'
+import TypeExtension from '../type-extension.js'
+import { type LuaGetCache, type LuaPushCache, LuaType, type LuaTypeDefinition } from '../types.js'
 
 /** A type defined through `LuaState.defineType`. */
 export default class DefinedTypeExtension<T = unknown> extends TypeExtension<T> {

@@ -1,4 +1,4 @@
-import type MultiReturn from './multireturn'
+import type MultiReturn from './multireturn.js'
 
 /**
  * An address in the wasm heap: a `lua_State`, or the storage behind a Lua value. Emscripten

@@ -1,6 +1,6 @@
-import type LuaState from '../state'
-import type Thread from '../thread'
-import TypeExtension from '../type-extension'
+import type LuaState from '../state.js'
+import type Thread from '../thread.js'
+import TypeExtension from '../type-extension.js'
 
 /** What `opaque(value)` is pushed as: a reference Lua can hold and hand back, with no members. */
 class UserdataTypeExtension extends TypeExtension<any> {
