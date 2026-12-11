@@ -88,13 +88,14 @@ Functions keep their identity across the boundary. A Lua function is one JS func
 as JS holds on to it, however many times it is read, and handed back to Lua it is the Lua function
 again; a JS function that Lua hands back is the function it was. So `emitter:off(name, handler)`
 finds the handler that `emitter:on(name, handler)` added. The JS side of a Lua function reports the
-number of parameters the function declares as its `length`.
+number of parameters the function declares as its `length`, and so does what `async(fn)` and
+`state.async(fn)` make of it.
 
 An error raised in Lua is a `LuaError` in JS, with the message, the traceback and the value that
-was raised (`luaValue`) kept apart. When it goes back into Lua, thrown by a JS function that had
-called a Lua callback or as the rejection of an awaited promise, Lua catches what was raised rather
-than the `LuaError`: the very table, the message, or the JS error a function threw. Passed to Lua
-any other way, as an argument or a global, it is the error object. A `LuaError` raised with a table
+was raised (`luaValue`) kept apart. When it goes back into Lua it is what was raised rather than
+the `LuaError`: the very table, the message, or the JS error a function threw. That holds whichever
+way it gets there: thrown by a JS function that had called a Lua callback, as the rejection of an
+awaited promise, or as the argument of an error handler or a `promise:catch`. A `LuaError` raised with a table
 keeps that table alive for as long as it is held itself, so one stored on an object the table
 refers to is a cycle neither collector can see through: drop the error when it has been handled.
 

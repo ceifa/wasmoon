@@ -18,12 +18,19 @@ export interface FunctionCallOptions {
 
 /**
  * What `async(fn)` returns, as a chunk that takes the JS function starting the run and gives back
- * the function doing the wrapping.
+ * the function doing the wrapping. The wrapper declares as many parameters as `fn` does, so that it
+ * reads as `fn` to whatever counts them: Express tells an error handler by its four. Calling it is
+ * no different for that, since a parameter left out is a nil to `fn` either way.
  */
-const ASYNC_SOURCE = `local start = ...
+const asyncSource = (parameterCount: number): string => {
+    const parameters = Array.from({ length: parameterCount }, (_, index) => `a${index + 1}, `).join('')
+    return `local start = ...
 return function(fn)
-    return function(...) return start(fn, ...) end
+    return function(${parameters}...) return start(fn, ${parameters}...) end
 end`
+}
+/** Past this a wrapper is left taking `...` alone: it and its call both have to fit in 255 registers. */
+const MAX_ASYNC_PARAMETERS = 100
 
 const UPVALUE_INDEX = LUA_REGISTRYINDEX - 1
 
@@ -351,7 +358,7 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
         if (!this.isLuaFunction(jsFunc)) {
             throw new TypeError('async expects a Lua function obtained from this state')
         }
-        return (...args) =>
+        const run = (...args: unknown[]): Promise<unknown> =>
             this.runCall((thread) => {
                 // Read off the function on every call rather than once above: holding on to it is
                 // what keeps its registry reference from being released.
@@ -366,11 +373,16 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
                 }
                 return args.length
             }, options)
+        if (jsFunc.length > 0) {
+            // The asynchronous function takes what the synchronous one does.
+            Object.defineProperty(run, 'length', { value: jsFunc.length, configurable: true })
+        }
+        return run
     }
 
     /**
      * Defines the Lua global `async`. What `async(fn)` returns is a Lua closure over `fn`, built by
-     * {@link ASYNC_SOURCE}, rather than a JS function holding it: that way nothing has to be
+     * {@link asyncSource}, rather than a JS function holding it: that way nothing has to be
      * collected across the two heaps, and the arguments of a call move from one Lua stack to
      * another without ever becoming JS values.
      */
@@ -389,8 +401,9 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
             return 1
         })
         // Compiled by the first call rather than for every state that injects it, most of which
-        // never make one: loading it up front cost a quarter of creating the state.
-        let wrap: number | undefined
+        // never make one: loading it up front cost a quarter of creating the state. One for each
+        // number of parameters a wrapped function has declared so far.
+        const wraps = new Map<number, number>()
 
         state.set(
             'async',
@@ -400,11 +413,15 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
                 if (type !== LuaType.Function) {
                     throw new TypeError(`async expects a function, got ${module.lua_typename(L, type)}`)
                 }
+                const declared = module.parameterCount(L, 1)
+                const parameterCount = declared <= MAX_ASYNC_PARAMETERS ? declared : 0
+                let wrap = wraps.get(parameterCount)
                 if (wrap === undefined) {
-                    thread.loadString(ASYNC_SOURCE, { name: '=async' })
+                    thread.loadString(asyncSource(parameterCount), { name: '=async' })
                     thread.pushValue(start)
                     module.lua_callk(L, 1, 1, 0, null)
                     wrap = module.luaL_ref(L, LUA_REGISTRYINDEX)
+                    wraps.set(parameterCount, wrap)
                 }
                 module.lua_rawgeti(L, LUA_REGISTRYINDEX, wrap)
                 module.lua_pushvalue(L, 1)

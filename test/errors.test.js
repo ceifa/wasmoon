@@ -79,27 +79,38 @@ describe('Errors that cross JS on their way through Lua', () => {
         })
     })
 
-    it('a LuaError is the value it was raised with when it is raised again, and the error object otherwise', async () => {
+    it('a LuaError handed to Lua is the value it was raised with, whichever way it gets there', async () => {
         using state = await withEach()
         const error = await state.doString(`raised = { code = 7 } error(raised)`).catch((caught) => caught)
         expect(error).to.be.instanceOf(LuaError)
 
-        // Passed as a value it is what JS has: an error, with a message and a traceback to read.
-        state.set('caught', error)
-        expect(await state.doString('return { type(caught), caught == raised, caught.message }')).to.be.eql([
-            'userdata',
-            false,
-            error.message,
-        ])
-
-        // Thrown by a function, or the rejection of a promise, it is raised: and what Lua catches
-        // is what was raised the first time.
+        // Raised again: thrown by a function, or the rejection of an awaited promise.
         state.set('rethrow', () => {
             throw error
         })
         expect(await state.doString('local ok, why = pcall(rethrow) return why == raised')).to.be.true
         state.set('failed', Promise.reject(error))
         expect(await state.doString('local ok, why = pcall(function() return failed:await() end) return why == raised')).to.be.true
+
+        // As a value: a global, and the argument an error handler is called with.
+        state.set('caught', error)
+        expect(await state.doString('return caught == raised')).to.be.true
+        state.set('handle', (handler) => handler(error))
+        expect(await state.doString('return handle(function(err) return err == raised and err.code end)')).to.be.equal(7)
+    })
+
+    it('the handler of a promise:catch is given the value that was raised, not the LuaError', async () => {
+        using state = await withEach()
+        // What a JS caller makes of a Lua function that fails: a promise rejected with a LuaError.
+        state.set('failing', () => state.doString(`error({ code = 404 })`))
+
+        expect(
+            await state.doString(`
+                local seen
+                failing():catch(function(err) seen = { type(err), err.code } end):await()
+                return seen
+            `),
+        ).to.be.eql(['table', 404])
     })
 
     it('a table raised in another state arrives as a table of its own', async () => {
@@ -107,10 +118,8 @@ describe('Errors that cross JS on their way through Lua', () => {
         using other = await getState()
         const error = await other.doString(`error({ code = 7 })`).catch((caught) => caught)
 
-        state.set('rethrow', () => {
-            throw error
-        })
-        expect(await state.doString('local ok, caught = pcall(rethrow) return { type(caught), caught.code }')).to.be.eql(['table', 7])
+        state.set('caught', error)
+        expect(await state.doString('return { type(caught), caught.code }')).to.be.eql(['table', 7])
     })
 
     it('a value that JS cannot hold as it is comes back as it was: bytes, a float, a coroutine', async () => {

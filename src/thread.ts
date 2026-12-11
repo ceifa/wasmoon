@@ -507,19 +507,9 @@ export default class Thread {
      */
     public raise(error: unknown): number {
         const module = this.module
-        this.pushRaised(error)
+        this.pushValue(error)
         ;(module.activeRun ?? this).rethrown = error instanceof LuaError ? new WeakRef(error) : undefined
         return module.lua_error(this.address)
-    }
-
-    /**
-     * Pushes `error` as the value to raise. Only here is a {@link LuaError} what it was raised
-     * with: handed to Lua any other way, as an argument or a field, it is the error object.
-     */
-    private pushRaised(error: unknown): void {
-        if (!(error instanceof LuaError) || !this.marshaller.errors.pushRaised(this, error)) {
-            this.pushValue(error)
-        }
     }
 
     /**
@@ -1197,7 +1187,7 @@ export default class Thread {
     /** Whether the value on top of the stack is the one `error` goes back into Lua as. */
     private isRaisedValue(error: LuaError): boolean {
         const { module, address: L } = this
-        this.pushRaised(error)
+        this.pushValue(error)
         const same = module.lua_rawequal(L, -1, -2) !== 0
         this.pop()
         return same

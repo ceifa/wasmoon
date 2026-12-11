@@ -93,6 +93,35 @@ describe('Function identity', () => {
         expect(state.get('print')).to.have.length(0)
     })
 
+    it('an asynchronous function declares the parameters of the function it runs', async () => {
+        using state = await getState()
+
+        // Lua's async(fn), which Express has to tell an error handler from a middleware by.
+        const handler = state.doStringSync('return async(function(err, req, res, next) return next end)')
+        expect(handler).to.have.length(4)
+        expect(await handler(1, 2, 3, 4)).to.be.equal(4)
+        expect(state.doStringSync('return async(function(a, ...) end)')).to.have.length(1)
+        expect(state.doStringSync('return async(function(...) end)')).to.have.length(0)
+
+        // And state.async(fn), from JS.
+        expect(state.async(state.doStringSync('return function(req, res, next) end'))).to.have.length(3)
+        expect(state.async(state.doStringSync('return function(...) end'))).to.have.length(0)
+    })
+
+    it('an asynchronous function passes on the arguments it is called with, however many it declares', async () => {
+        using state = await getState()
+        const count = state.doStringSync(`return async(function(a, b, ...) return select('#', ...) * 100 + (b or 10) + (a or 1) end)`)
+
+        expect(await count()).to.be.equal(11)
+        expect(await count(2)).to.be.equal(12)
+        expect(await count(2, 20)).to.be.equal(22)
+        expect(await count(2, 20, 'x', 'y', 'z')).to.be.equal(322)
+        // Past what a wrapper declares for itself, the function is still called with all of them.
+        const many = Array.from({ length: 150 }, (_, index) => `p${index + 1}`).join(', ')
+        const last = state.doStringSync(`return async(function(${many}) return p150 end)`)
+        expect(await last(...Array.from({ length: 150 }, (_, index) => index + 1))).to.be.equal(150)
+    })
+
     it('state.async still takes the one wrapper of a Lua function', async () => {
         using state = await getState()
         const add = state.doStringSync('add = function(a, b) return a + b end return add')

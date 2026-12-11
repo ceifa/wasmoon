@@ -88,16 +88,19 @@ class ErrorTypeExtension extends TypeExtension<Error> {
     }
 
     public push(thread: Thread, error: Error): void {
-        this.pushReference(thread, error)
+        if (!(error instanceof LuaError) || !this.pushRaised(thread, error)) {
+            this.pushReference(thread, error)
+        }
     }
 
     /**
-     * A {@link LuaError} is what an error raised in Lua crosses JS in, and raised in Lua again it
-     * is what was raised rather than the envelope: the very table when it was raised in this state,
-     * the JS error a function threw, the message. False when there is nothing to give back, a nil
-     * or a value with no JS representation raised somewhere else.
+     * A {@link LuaError} is what an error raised in Lua crosses JS in, and back in Lua it is what
+     * was raised rather than the envelope, whichever way it gets there: raised again, or handed to
+     * an error handler as an argument. The very table when it was raised in this state, the JS
+     * error a function threw, the message. False when there is nothing to give back, a nil or a
+     * value with no JS representation raised somewhere else.
      */
-    public pushRaised(thread: Thread, error: LuaError): boolean {
+    private pushRaised(thread: Thread, error: LuaError): boolean {
         const reference = this.raised.get(error)
         if (reference !== undefined) {
             thread.module.lua_rawgeti(thread.address, LUA_REGISTRYINDEX, reference)
