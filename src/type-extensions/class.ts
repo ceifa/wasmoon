@@ -48,14 +48,19 @@ class ClassObjectExtension extends TypeExtension<LuaClass> {
         super(state, `${name}.class`)
         this.construct = (...args: any[]) => Reflect.construct(ctor, args)
 
-        this.defineMetatable(
-            {
-                __call: (_self: unknown, ...args: any[]) => Reflect.construct(ctor, args),
-                __index: (_self: unknown, key: unknown) => this.get(key),
-                __tostring: () => `class ${name}`,
-            },
-            { exclusive: true },
-        )
+        try {
+            this.defineMetatable(
+                {
+                    __call: (_self: unknown, ...args: any[]) => Reflect.construct(ctor, args),
+                    __index: (_self: unknown, key: unknown) => this.get(key),
+                    __tostring: () => `class ${name}`,
+                },
+                { exclusive: true },
+            )
+        } catch (error) {
+            this.release()
+            throw error
+        }
     }
 
     public push(thread: Thread): void {
@@ -115,20 +120,28 @@ export default class ClassTypeExtension<T extends object = object> extends TypeE
         options: LuaClassOptions<T> = {},
     ) {
         super(state, classNameOf(ctor, options))
-        this.members = options.members && new Set(options.members)
 
-        const { metamethods = {} } = options
-        for (const key of RESERVED_METAMETHODS) {
-            if (key in metamethods) {
-                throw new TypeError(`defineClass cannot replace ${key}`)
+        // Everything that can throw from here on is inside, the reading of the options too: the
+        // name is taken by now, and only the catch below gives it back.
+        try {
+            this.members = options.members && new Set(options.members)
+            const { metamethods = {} } = options
+            for (const key of RESERVED_METAMETHODS) {
+                if (key in metamethods) {
+                    throw new TypeError(`defineClass cannot replace ${key}`)
+                }
             }
-        }
 
-        this.defineMetatable({ __newindex: this.set, ...metamethods }, { exclusive: true })
-        if (!('__index' in metamethods)) {
-            this.installIndex()
+            this.defineMetatable({ __newindex: this.set, ...metamethods }, { exclusive: true })
+            if (!('__index' in metamethods)) {
+                this.installIndex()
+            }
+            this.classObject = new ClassObjectExtension(state, this.name, ctor, options.statics && new Set(options.statics))
+        } catch (error) {
+            // Nothing of a definition that failed stays behind, so the corrected one can be made.
+            this.release()
+            throw error
         }
-        this.classObject = new ClassObjectExtension(state, this.name, ctor, options.statics && new Set(options.statics))
     }
 
     public push(thread: Thread, instance: T): void {

@@ -382,6 +382,13 @@ async function run({ argv, actions, forceInteractive, showVersion, ignoreEnv, sc
                 thread.pushValue(scriptArg)
             }
             await thread.run(scriptArgs.length)
+        } catch (error) {
+            // What the failed script left to be closed, which the pcall of the reference
+            // implementation closes on its way out. The reset reports the script's error again.
+            try {
+                thread.resetThread()
+            } catch {}
+            throw error
         } finally {
             thread.close()
             state.setTop(stackTop)

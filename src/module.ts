@@ -476,6 +476,14 @@ export default class LuaModule extends LuaBindings {
     public readonly fs: LuaFileSystem
 
     declare public wasmoon_set_await_hook: (hook: number, resumeHook: number) => void
+    /**
+     * `lua_getglobal` for a caller with no Lua call under it: what an `__index` on the globals
+     * table raises is caught. Returns the type of the value pushed or, negated, the status of the
+     * error pushed in its place.
+     */
+    declare public wasmoon_getglobal: (L: LuaAddress, name: string) => number
+    /** `lua_setglobal` likewise, returning the status. An error takes the place of the value. */
+    declare public wasmoon_setglobal: (L: LuaAddress, name: string) => LuaReturn
     declare public wasmoon_push_jsfunction: (L: LuaAddress, callHook: number) => void
     declare public wasmoon_push_cached: (L: LuaAddress, cacheRef: number, index: number, expectedType: LuaType) => number
     declare public wasmoon_metatable_ptr: (L: LuaAddress, idx: number) => LuaAddress
@@ -547,6 +555,8 @@ export default class LuaModule extends LuaBindings {
      * is reentrancy safe.
      */
     public pendingSuspend: PendingSuspend | undefined
+    /** What `Thread.callProtected` is running under its pcall, read by the C function it pushed. */
+    public protectedBody: (() => void) | undefined
     /** The innermost Lua driver. Installed only while entering or continuing Lua. */
     public activeRun: Thread | undefined
     private asyncSteps = 0
@@ -562,6 +572,8 @@ export default class LuaModule extends LuaBindings {
     private stringBuffer = 0
     private stringBufferCapacity = 0
     private stringBufferView: Uint8Array | undefined
+    /** Set while {@link withCString} has lent the shared buffer out, so nothing else writes to it. */
+    private stringBufferLent = false
     private awaitHookInstalled = false
     // Initialized together on the first short ASCII read. Numeric-only runtimes need no cache.
     // Empty slots hold '', which no non-empty read can match, under a hash of 0.
@@ -587,6 +599,8 @@ export default class LuaModule extends LuaBindings {
         this.rawLuaLToLString = this.exported('luaL_tolstring')
         this.rawLuaPushString = this.exported('lua_pushstring')
         this.wasmoon_set_await_hook = this.exported('wasmoon_set_await_hook')
+        this.wasmoon_getglobal = this.wrapWithStringArguments(this.exported('wasmoon_getglobal'), 'nns')
+        this.wasmoon_setglobal = this.wrapWithStringArguments(this.exported('wasmoon_setglobal'), 'nns')
         this.wasmoon_push_jsfunction = this.exported('wasmoon_push_jsfunction')
         this.wasmoon_push_cached = this.exported('wasmoon_push_cached')
         this.wasmoon_metatable_ptr = this.exported('wasmoon_metatable_ptr')
@@ -747,8 +761,10 @@ export default class LuaModule extends LuaBindings {
     public unmount(virtualPath: string): void {
         this.filesystem.unmount(virtualPath)
         // Dropped only once Emscripten agrees it was a mount point, so a failed unmount leaves the
-        // bookkeeping matching what is actually mounted.
-        const index = this.mounts.findIndex((mount) => mount.virtualPath === virtualPath)
+        // bookkeeping matching what is actually mounted. Compared the way resolveMount stored it,
+        // which is without the trailing slash Emscripten accepts here too.
+        const mountPoint = virtualPath.replace(/\/+$/, '')
+        const index = this.mounts.findIndex((mount) => mount.virtualPath === mountPoint)
         if (index >= 0) {
             this.mounts.splice(index, 1)
         }
@@ -862,18 +878,23 @@ export default class LuaModule extends LuaBindings {
 
     /**
      * Calls `use` with a NUL terminated copy of `value` in wasm memory, valid only for that call.
-     * Reuses the shared string buffer, so `use` must not push another string of its own.
+     * The shared string buffer is lent out for as long as `use` runs: Lua reads a chunk out of it
+     * while parsing, and a collection in the middle of that can run a finalizer that pushes a
+     * string of its own, which then gets an allocation instead of the bytes still being read.
      */
     public withCString<T>(value: string, use: (pointer: number, length: number) => T): T {
         // The NUL is not part of the length, but a caller that reads the pointer as a C string
         // (a chunk name, say) needs it there.
         const capacity = value.length * MAX_UTF8_BYTES_PER_CHAR + 1
         const pointer = this.acquireStringBuffer(capacity)
+        const lent = this.stringBufferLent
+        this.stringBufferLent = true
         try {
             const written = this.writeString(value, pointer, capacity - 1)
             this.heap[pointer + written] = 0
             return use(pointer, written)
         } finally {
+            this.stringBufferLent = lent
             this.releaseStringBuffer(pointer)
         }
     }
@@ -1157,8 +1178,9 @@ export default class LuaModule extends LuaBindings {
     }
 
     private acquireStringBuffer(size: number): number {
-        if (size > REUSABLE_STRING_BUFFER_LIMIT) {
-            const pointer = this.emscripten._malloc(size)
+        if (size > REUSABLE_STRING_BUFFER_LIMIT || this.stringBufferLent) {
+            // Never zero bytes, which malloc may answer with the null this takes for a failure.
+            const pointer = this.emscripten._malloc(size || 1)
             if (!pointer) {
                 throw new Error(`failed to allocate ${size} bytes for a string`)
             }

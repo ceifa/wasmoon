@@ -193,6 +193,11 @@ export default class Marshaller {
                     this.functions.push(thread, target as (...args: any[]) => unknown)
                 } else {
                     this.tables.push(thread, target, cache)
+                    // An object referenced twice in one push is one table, which comes back with
+                    // the metatable an earlier reference gave it. The first one given stays.
+                    if (wrapped.metatable && thread.module.wasmoon_metatable_ptr(thread.address, -1) !== 0) {
+                        break
+                    }
                 }
                 if (wrapped.metatable) {
                     thread.setMetatable(-1, wrapped.metatable)

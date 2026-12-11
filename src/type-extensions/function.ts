@@ -163,6 +163,10 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
             return
         }
         if (callThread !== this.pooledCallThread) {
+            if (failed) {
+                // What the pooled thread gets below: the to-be-closed variables the error left pending.
+                this.state.module.lua_resetthread(callThread.address)
+            }
             callThread.close()
             this.callbackContext!.pop()
             return

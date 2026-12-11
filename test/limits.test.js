@@ -370,4 +370,30 @@ describe('Run limits', () => {
         expect(error).to.be.an('error')
         expect(error).to.not.be.an.instanceOf(LuaInterruptError)
     })
+
+    it('a loop of pcalls does not outlast the limit', async function () {
+        this.timeout(20_000)
+        using state = await getState()
+        // Each interrupt is caught, and so is the next one. From the second on there is one for
+        // every instruction, the loop's own included.
+        const swallowing = 'while true do pcall(function() while true do end end) end'
+
+        expect(() => state.doStringSync(swallowing, { maxInstructions: 5_000 })).to.throw(LuaInstructionLimitError)
+        expect(() => state.doStringSync(swallowing, { timeout: 20 })).to.throw(LuaTimeoutError)
+        await expect(state.doString(swallowing, { maxInstructions: 5_000 })).to.eventually.be.rejectedWith(LuaInstructionLimitError)
+        await expect(state.doString(swallowing, { timeout: 20 })).to.eventually.be.rejectedWith(LuaTimeoutError)
+
+        expect(state.doStringSync('return 1 + 1')).to.be.equal(2)
+    })
+
+    it('a coroutine created under a limit is free of it in a run without one', async function () {
+        this.timeout(20_000)
+        using state = await getState()
+        await state.doString(`step = coroutine.wrap(function() while true do for _ = 1, 20000 do end coroutine.yield('stepped') end end)`, {
+            maxInstructions: 1_000,
+        })
+
+        expect(await state.doString('return step()')).to.be.equal('stepped')
+        await expect(state.doString('return step()', { maxInstructions: 1_000 })).to.eventually.be.rejectedWith(LuaInstructionLimitError)
+    })
 })

@@ -1,5 +1,5 @@
 import { EventEmitter } from 'events'
-import { LuaReturn, LuaThread, LuaType, copy, opaque, proxy } from '../dist/index.js'
+import { LuaError, LuaReturn, LuaThread, LuaType, copy, opaque, proxy, raw } from '../dist/index.js'
 import { expect } from 'chai'
 import { getState, getLua } from './utils.js'
 import { setTimeout } from 'node:timers/promises'
@@ -1448,6 +1448,115 @@ describe('State', () => {
             expect(results[i]).to.equal(i)
         }
     })
+
+    it('call should leave nothing on the stack, whether the function returns or raises', async () => {
+        using state = await getState()
+        state.doStringSync('function add(a, b) return a + b end function boom() error("kaboom") end')
+
+        for (let i = 0; i < 5; i++) {
+            expect(state.call('add', i, 1)).to.be.eql([i + 1])
+            expect(() => state.call('boom')).to.throw('kaboom')
+            expect(() => state.call('missing')).to.throw(TypeError)
+        }
+
+        expect(state.getTop()).to.be.equal(0)
+    })
+
+    it('get should leave nothing on the stack when the value has no JS representation', async () => {
+        using state = await getState()
+
+        for (let i = 0; i < 5; i++) {
+            // A table holding the FILE* userdata of the standard streams.
+            expect(() => state.get('io')).to.throw('has no JS representation')
+        }
+
+        expect(state.getTop()).to.be.equal(0)
+    })
+
+    it('a globals table that raises on an unknown name is an error from JS too, not a panic', async () => {
+        using state = await getState()
+        state.doStringSync(`setmetatable(_G, {
+            __index = function(_, name) error('undefined variable ' .. name, 2) end,
+            __newindex = function(_, name) error('undeclared variable ' .. name, 2) end,
+        })`)
+
+        for (let i = 0; i < 300; i++) {
+            expect(() => state.get('missing')).to.throw(LuaError, 'undefined variable missing')
+        }
+        expect(() => state.set('fresh', 1)).to.throw(LuaError, 'undeclared variable fresh')
+        expect(() => state.call('missing')).to.throw(LuaError, 'undefined variable missing')
+        expect(() => state.getTable('missing', () => {})).to.throw(LuaError, 'undefined variable missing')
+        expect(state.getTop()).to.be.equal(0)
+
+        state.doStringSync('rawset(_G, "declared", 7)')
+        expect(state.get('declared')).to.be.equal(7)
+        state.set('declared', 8)
+        expect(state.doStringSync('return declared')).to.be.equal(8)
+    })
+
+    it('a globals table is looked at when it is accessed, whenever it was given its metatable', async () => {
+        using state = await getState()
+        const strict = `setmetatable(_G, {
+            __index = function(_, name) error('undefined variable ' .. name, 2) end,
+            __newindex = function(_, name) error('undeclared variable ' .. name, 2) end,
+        })`
+        expect(state.get('print')).to.be.a('function')
+
+        // Given by the very value being set, while it is read on its way into Lua.
+        const value = copy({
+            get field() {
+                state.doStringSync(strict)
+                return 1
+            },
+        })
+        expect(() => state.set('fresh', value)).to.throw(LuaError, 'undeclared variable fresh')
+        expect(() => state.get('missing')).to.throw(LuaError, 'undefined variable missing')
+        expect(state.getTop()).to.be.equal(0)
+    })
+
+    it('a metatable given to the globals table from JS is one whose errors are caught too', async () => {
+        using state = await getState()
+        state.getGlobal('_G')
+        state.setMetatable(-1, {
+            // Raw, so that the globals table is not read into JS as the first argument.
+            __index: raw(() => {
+                throw new Error('no such global')
+            }),
+        })
+        state.pop()
+
+        expect(() => state.get('missing')).to.throw('no such global')
+        expect(state.get('print')).to.be.a('function')
+        expect(state.getTop()).to.be.equal(0)
+    })
+
+    it('an error value whose __tostring raises is still reported as an error', async () => {
+        using state = await getState()
+        const failing = `error(setmetatable({}, { __tostring = function() error('no description') end }))`
+
+        expect(() => state.doStringSync(failing)).to.throw(LuaError, /^table: /)
+        await expect(state.doString(failing)).to.eventually.be.rejectedWith(LuaError, /^table: /)
+        expect(state.doStringSync('return 1 + 1')).to.be.equal(2)
+    })
+
+    it('a chunk is loaded intact when a finalizer pushes a string while it is being parsed', async () => {
+        using state = await getState()
+        // Strings share one buffer on their way into Lua, and the parser reads the chunk out of it.
+        state.set('describe', () => 'Z'.repeat(20_000))
+        state.doStringSync(`function litter()
+            for i = 1, 200 do setmetatable({}, { __gc = function() describe() end }) end
+        end`)
+        let source = ''
+        for (let i = 0; source.length < 20_000; i++) {
+            source += `v${i} = "some string number ${i}"\n`
+        }
+        source += 'return "loaded"'
+
+        for (let i = 0; i < 40; i++) {
+            state.doStringSync('litter()')
+            expect(state.doStringSync(source)).to.be.equal('loaded')
+        }
+    })
 })
 
 describe('Load mode', () => {
@@ -1606,6 +1715,26 @@ describe('Marshalling', () => {
         expect(await state.doString('return n + 1')).to.be.equal(6)
         expect(await state.doString('return s')).to.be.equal('text')
     })
+
+    it('a copy with a metatable that is referenced twice is one table with that metatable', async () => {
+        using state = await getState()
+        const shared = copy({ a: 1 }, { metatable: { __index: { hello: 'world' } } })
+
+        state.set('pair', copy({ first: shared, second: shared }))
+
+        expect(state.doStringSync('return pair.first == pair.second')).to.be.true
+        expect(state.doStringSync('return pair.second.hello')).to.be.equal('world')
+    })
+
+    it('a copy with a metatable keeps it when the same object is referenced plainly first', async () => {
+        using state = await getState()
+        const plain = { a: 1 }
+
+        state.set('pair', copy({ first: plain, second: copy(plain, { metatable: { __index: { hello: 'world' } } }) }))
+
+        expect(state.doStringSync('return pair.first == pair.second')).to.be.true
+        expect(state.doStringSync('return pair.first.hello')).to.be.equal('world')
+    })
 })
 
 describe('Memory', () => {
@@ -1631,6 +1760,17 @@ describe('Memory', () => {
         await state.doString('big = {} for i = 1, 5000 do big[i] = i end')
 
         expect(state.memory.used).to.be.greaterThan(before)
+    })
+
+    it('setting a value that does not fit under the cap is an error rather than a panic', async () => {
+        using state = await getState({ memory: { max: 1024 * 1024 } })
+
+        expect(() => state.set('big', 'x'.repeat(4 * 1024 * 1024))).to.throw(LuaError, 'not enough memory')
+        expect(() => state.set('list', copy(Array.from({ length: 500_000 }, (_, i) => i)))).to.throw(LuaError, 'not enough memory')
+
+        state.set('small', 'fits')
+        expect(state.get('small')).to.be.equal('fits')
+        expect(state.getTop()).to.be.equal(0)
     })
 })
 

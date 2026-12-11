@@ -188,6 +188,53 @@ describe('Async runs', () => {
         state.close()
         await expect(running).to.eventually.be.rejectedWith('the Lua state is closed')
     })
+
+    it('a run that fails closes the to-be-closed variables it left pending', async function () {
+        this.timeout(20_000)
+        using state = await getState()
+        const closed = []
+        state.set('closed', (name) => {
+            closed.push(name)
+        })
+        const guard = (name) => `local ${name} <close> = setmetatable({}, { __close = function() closed('${name}') end })`
+
+        await expect(state.doString(`${guard('raised')} error('boom')`)).to.eventually.be.rejectedWith('boom')
+        await expect(state.doString(`${guard('timedout')} while true do end`, { timeout: 20 })).to.eventually.be.rejectedWith(
+            LuaTimeoutError,
+        )
+        state.set('sleep', sleep)
+        await expect(state.doString(`${guard('parked')} sleep(60000):await()`, { timeout: 20 })).to.eventually.be.rejectedWith(
+            LuaTimeoutError,
+        )
+        const fails = state.doStringSync(`return function() ${guard('called')} error('boom') end`)
+        await expect(state.async(fails)()).to.eventually.be.rejectedWith('boom')
+
+        expect(closed).to.be.eql(['raised', 'timedout', 'parked', 'called'])
+    })
+
+    it('a Lua function that fails inside another call closes its to-be-closed variables', async () => {
+        using state = await getState()
+        const closed = []
+        state.set('closed', (name) => {
+            closed.push(name)
+        })
+        state.set('attempt', (fn) => {
+            try {
+                fn()
+            } catch {
+                return 'caught'
+            }
+        })
+        state.doStringSync(`inner = function()
+            local guard <close> = setmetatable({}, { __close = function() closed('nested') end })
+            error('boom')
+        end`)
+
+        // The outer call holds the thread calls reuse, so the inner one runs on one of its own.
+        state.doStringSync('attempt(function() return attempt(inner) end)')
+
+        expect(closed).to.be.eql(['nested'])
+    })
 })
 
 describe('Awaiting outside an async run', () => {

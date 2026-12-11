@@ -21,6 +21,7 @@ import {
     type LuaInjectName,
     type LuaLimits,
     type LuaMemoryOptions,
+    LuaReturn,
     type LuaRunOptions,
     LuaType,
     type LuaTypeDefinition,
@@ -133,29 +134,36 @@ export default class LuaState extends Thread {
         }
         cmodule.states.set(this.address, this)
 
-        this.gc = new LuaGarbageCollector(this, gc)
+        try {
+            this.gc = new LuaGarbageCollector(this, gc)
 
-        // Each takes what it needs from the ones before it: a metatable's functions are pushed
-        // through the function extension, and its tables through the table one.
-        marshaller.objects = objects
-        marshaller.tables = createTableType(this)
-        marshaller.functions = createFunctionType(this, { onAsyncError: options.onAsyncError })
-        marshaller.opaques = createUserdataType(this)
-        marshaller.proxies = createProxyType(this)
-        // Contains the :await functionality.
-        marshaller.promises = createPromiseType(this, injects('Promise'))
-        marshaller.errors = createErrorType(this, injects('Error'))
-        if (injects('null')) {
-            marshaller.nulls = createNullType(this)
-        }
+            // Each takes what it needs from the ones before it: a metatable's functions are pushed
+            // through the function extension, and its tables through the table one.
+            marshaller.objects = objects
+            marshaller.tables = createTableType(this)
+            marshaller.functions = createFunctionType(this, { onAsyncError: options.onAsyncError })
+            marshaller.opaques = createUserdataType(this)
+            marshaller.proxies = createProxyType(this)
+            // Contains the :await functionality.
+            marshaller.promises = createPromiseType(this, injects('Promise'))
+            marshaller.errors = createErrorType(this, injects('Error'))
+            if (injects('null')) {
+                marshaller.nulls = createNullType(this)
+            }
 
-        const libraryMask = resolveLibraryMask(libs)
-        if (libraryMask !== 0) {
-            this.module.luaL_openselectedlibs(this.address, libraryMask, 0)
-        }
+            const libraryMask = resolveLibraryMask(libs)
+            if (libraryMask !== 0) {
+                this.module.luaL_openselectedlibs(this.address, libraryMask, 0)
+            }
 
-        if (injects('async')) {
-            marshaller.functions.injectAsync()
+            if (injects('async')) {
+                marshaller.functions.injectAsync()
+            }
+        } catch (error) {
+            // An option that turned out to be invalid, found after the Lua state it was for had
+            // been created: nobody is handed this object, so nobody else could ever close it.
+            this.close()
+            throw error
         }
     }
 
@@ -298,23 +306,51 @@ export default class LuaState extends Thread {
         // Without this a read from a closed state returns whatever the freed memory now holds,
         // which is the one failure mode with nothing to notice it by.
         this.assertNotClosed()
-        const type = this.module.lua_getglobal(this.address, name)
-        const value = this.getValue(-1, type)
-        this.pop()
-        return value
+        // getGlobal, spelled out: this is one of the calls the interop benchmarks measure, and the
+        // frame in between showed up in them.
+        const type = this.module.wasmoon_getglobal(this.address, name)
+        if (type < LuaType.None) {
+            this.throwPushedError(-type)
+        }
+        try {
+            return this.getValue(-1, type)
+        } finally {
+            // Also when the value has no JS representation, which is an error with it still here.
+            this.pop()
+        }
     }
 
     /** Sets the value of a global variable. */
     public set(name: string, value: unknown): void {
         this.assertNotClosed()
+        if (this.memory?.max !== undefined) {
+            this.setUnderCap(name, value)
+            return
+        }
         this.pushValue(value)
-        this.module.lua_setglobal(this.address, name)
+        // setGlobal, spelled out as in get.
+        const status = this.module.wasmoon_setglobal(this.address, name)
+        if (status !== LuaReturn.Ok) {
+            this.throwPushedError(status)
+        }
+    }
+
+    /**
+     * {@link set} on a state with a cap on its memory, where a value that does not fit fails while
+     * it is being pushed: only a protected call turns that into an error. Apart from `set`, which
+     * stays small enough to be inlined into its callers that way.
+     */
+    private setUnderCap(name: string, value: unknown): void {
+        this.callProtected(() => {
+            this.pushValue(value)
+            this.module.lua_setglobal(this.address, name)
+        })
     }
 
     public getTable(name: string, callback: (index: number) => void): void {
         this.assertNotClosed()
         const startStackTop = this.getTop()
-        const type = this.module.lua_getglobal(this.address, name)
+        const type = this.getGlobal(name)
         try {
             if (type !== LuaType.Table) {
                 throw new TypeError(`Unexpected type in ${name}. Expected ${LuaType[LuaType.Table]}. Got ${LuaType[type]}.`)
@@ -332,7 +368,15 @@ export default class LuaState extends Thread {
         }
     }
 
-    /** Closes the state and frees everything it owns. Safe to call more than once. */
+    /**
+     * Closes the state and frees everything it owns. Safe to call more than once.
+     *
+     * Called by a function that Lua is in the middle of calling, the state is closed to everything
+     * from then on, but its memory is only freed once that call has unwound: the script goes on
+     * to wherever it stops by itself, with every use of the state from JS refused. The call that
+     * was under way ends as its kind does: a synchronous one returns what the script returned, and
+     * an asynchronous one is rejected, as every pending run of a state that closes is.
+     */
     public override close(): void {
         if (this.isClosed()) {
             return
@@ -340,16 +384,27 @@ export default class LuaState extends Thread {
 
         super.close()
         this.idleAsyncThreads.length = 0
-        this.module.states.delete(this.address)
 
-        // Do this before removing the gc to force.
-        // Here rather than in the threads because you don't
-        // actually close threads, just pop them. Only the top-level
-        // lua state needs closing.
-        this.module.lua_close(this.address)
+        // Anything on the wasm stack may be this state's own Lua, about to return into memory
+        // `lua_close` frees. A microtask only runs once the JS stack, and so that one, is empty.
+        if (this.module.stackSave() === this.module.mainStackPointer) {
+            this.free()
+        } else {
+            queueMicrotask(() => this.free())
+        }
+    }
 
-        if (this.allocatorFunctionPointer) {
-            this.module.removeFunction(this.allocatorFunctionPointer)
+    private free(): void {
+        // Only the state itself needs closing: its threads go with it. Still registered while it
+        // does, because closing runs the finalizers, and one that calls a JS function is looked up
+        // there like any other call.
+        try {
+            this.module.lua_close(this.address)
+        } finally {
+            this.module.states.delete(this.address)
+            if (this.allocatorFunctionPointer) {
+                this.module.removeFunction(this.allocatorFunctionPointer)
+            }
         }
     }
 
@@ -388,7 +443,8 @@ export default class LuaState extends Thread {
             this.releaseAsyncThread(entry, true)
             return Promise.reject(error)
         }
-        return entry.thread.run(argCount, options).then(
+        // A failed run closes its thread, which is dropped rather than put back with the idle ones.
+        return Thread.runDisposable(entry.thread, argCount, options).then(
             (values) => {
                 this.releaseAsyncThread(entry, false)
                 const first = values[0]

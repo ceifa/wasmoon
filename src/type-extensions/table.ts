@@ -105,13 +105,19 @@ class TableTypeExtension extends TypeExtension<TableType> {
 
         module.lua_pushnil(L)
         let i = 0
-        while (module.lua_next(L, index)) {
-            if (isArray) {
-                ;(table as any[])[i++] = thread.getValue(valueIndex, undefined, seenMap)
-            } else {
-                ;(table as Record<string, any>)[this.readKey(thread, keyIndex)] = thread.getValue(valueIndex, undefined, seenMap)
+        try {
+            while (module.lua_next(L, index)) {
+                if (isArray) {
+                    ;(table as any[])[i++] = thread.getValue(valueIndex, undefined, seenMap)
+                } else {
+                    ;(table as Record<string, any>)[this.readKey(thread, keyIndex)] = thread.getValue(valueIndex, undefined, seenMap)
+                }
+                module.lua_pop(L, 1)
             }
-            module.lua_pop(L, 1)
+        } catch (error) {
+            // A value with no JS representation stops the walk with its key and itself still here.
+            thread.setTop(keyIndex - 1)
+            throw error
         }
     }
 
