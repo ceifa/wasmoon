@@ -57,21 +57,47 @@ A value crosses into Lua by what it is, unless you say otherwise:
 | JS value                          | in Lua                                                                    |
 | --------------------------------- | ------------------------------------------------------------------------- |
 | number, bigint, string, boolean   | the same value                                                            |
-| `undefined`, `null`               | `nil` (see [Null](#null))                                                 |
+| `undefined`, `null`               | `nil`, which comes back as `undefined` (see [Null](#null))                |
 | function                          | a function                                                                |
 | promise                           | a userdata with `:await()`, `:next()`, `:catch()` and `:finally()`        |
 | `Error`                           | a read-only userdata that renders as its message                          |
 | any other object, arrays included | a proxy: a userdata that forwards to the object, which keeps its identity |
 
 A proxy exposes the object's members, so `obj.field`, `obj:method()`, `#arr`, `pairs(obj)` and
-`arr[1]` (an array is indexed from 1, anything else by the key given) all reach the JS object.
-Create the state with `objects: 'copy'` and an object is copied into a plain Lua table instead.
+`arr[1]` all reach the JS object. An array is indexed from 1, and so is a typed array or a `Buffer`;
+anything else is indexed by the key given. Create the state with `objects: 'copy'` and an object is
+copied into a plain Lua table instead.
+
+A method read off a proxy is called on the object it was read from, whichever way the call is
+written: `set:add(1)` and `set.add(1)` are both `set.add(1)` to JS. A first argument that is the
+object itself is taken for the receiver a `:` passes, which Lua does not tell from one written
+out: `set.add(set)` is `set.add()`, and a set is added to itself with `set:add(set)`.
 
 An error exposes its `message`, `name`, `stack` and whatever it carries as own properties (`code`,
 `cause`, ...), and nothing inherited.
 
 Coming back, a Lua table is copied into an object or an array, a Lua function becomes a JS
-function, and a userdata that came from JS is the JS value it was.
+function, and a userdata that came from JS is the JS value it was. A `nil` is `undefined`: an
+argument Lua left out or passed as `nil`, the result of a function that returned nothing, a global
+that is not there. JS `null` only comes back from the [`null` sentinel](#null).
+
+A JS function called from Lua returns one value, as it does in JS, so one that returns `undefined`
+returns one `nil`. Return a `LuaMultiReturn` for several values, or an empty one for none.
+
+Functions keep their identity across the boundary. A Lua function is one JS function for as long
+as JS holds on to it, however many times it is read, and handed back to Lua it is the Lua function
+again; a JS function that Lua hands back is the function it was. So `emitter:off(name, handler)`
+finds the handler that `emitter:on(name, handler)` added. The JS side of a Lua function reports the
+number of parameters the function declares as its `length`, and so does what `async(fn)` and
+`state.async(fn)` make of it.
+
+An error raised in Lua is a `LuaError` in JS, with the message, the traceback and the value that
+was raised (`luaValue`) kept apart. When it goes back into Lua it is what was raised rather than
+the `LuaError`: the very table, the message, or the JS error a function threw. That holds whichever
+way it gets there: thrown by a JS function that had called a Lua callback, as the rejection of an
+awaited promise, or as the argument of an error handler or a `promise:catch`. A `LuaError` raised with a table
+keeps that table alive for as long as it is held itself, so one stored on an object the table
+refers to is a cycle neither collector can see through: drop the error when it has been handled.
 
 ### One value: `copy`, `proxy`, `opaque`, `raw`
 
@@ -239,6 +265,15 @@ const cli = await LuaRuntime.load({ fs: 'host' })
 `fs: 'host'` there is nothing to mount, because every host path already resolves — and `lua.chdir`
 moves the Node process itself, since a process has only one working directory.
 
+Lua's files are buffered, as they are in C. What a script wrote to a file it left open reaches the
+host when the file or its state is closed, when you call `lua.flush()`, which throws if a write
+fails, or when the Node process ends with the runtime still referenced: one that was dropped and
+collected before then took its buffers with it.
+
+With `fs: 'host'` a read or a write on a pipe waits for the other end, as it does in C, and Node's
+event loop waits with it: a script writing to a pipe that only the same process would read from
+never gets through.
+
 > [!WARNING]
 > A filesystem is not a sandbox on its own. Lua's `os.execute` runs a real command through the shell
 > in Node whichever filesystem you pick, and `os.exit` sets the host process exit code. Leave `os`
@@ -296,8 +331,8 @@ Both minified, and wasmoon counted as its JS plus `glue.wasm`:
 
 |             | wasmoon           | fengari |
 | ----------- | ----------------- | ------- |
-| **plain**   | 301kB (107 + 194) | 228kB   |
-| **gzipped** | 128kB (34 + 94)   | 74kB    |
+| **plain**   | 307kB (113 + 194) | 228kB   |
+| **gzipped** | 130kB (36 + 94)   | 74kB    |
 
 Almost all of wasmoon's weight is the wasm, which is a separate file: it is fetched in parallel
 with your JS rather than parsed as part of it, and it caches on its own across releases of your app.
@@ -381,7 +416,10 @@ build.
 
 ### Null
 
-`null` is injected as userdata type if `inject` is `true` or names `'null'`. This works as expected except that it will evaluate to `true` in Lua.
+Lua has one value for nothing and JS has two. A `nil` is `undefined` in JS, and both `undefined`
+and `null` are `nil` in Lua, unless `null` is injected (`inject` is `true` or names `'null'`): then
+a JS `null` is a sentinel of its own, a userdata that reads back as `null`. It works as expected
+except that, being a value, it is truthy in Lua.
 
 ### Promises
 

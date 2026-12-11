@@ -1,9 +1,18 @@
-import type LuaState from '../state'
-import type Thread from '../thread'
-import TypeExtension from '../type-extension'
-import { type LuaGetCache, type LuaPushCache, LuaType } from '../types'
+import type LuaState from '../state.js'
+import type Thread from '../thread.js'
+import TypeExtension from '../type-extension.js'
+import { type LuaGetCache, type LuaPushCache, LuaType } from '../types.js'
 
 export type TableType = Record<any, any> | any[]
+
+/**
+ * The room one level of a copy asks for before it uses any: the table and one value for a push, a
+ * key and a value for a read, and in both what marshalling the value puts on the stack meanwhile.
+ * Asked for at every level because nothing else bounds how deep a value nests, and Lua checks
+ * nothing on a push: past the end of the stack is somebody else's memory.
+ */
+const PUSH_SLOTS = 8
+const READ_SLOTS = 8
 
 class PushCache extends Map<unknown, number> {
     public constructor(public readonly stackIndex: number) {
@@ -23,6 +32,9 @@ class TableTypeExtension extends TypeExtension<TableType> {
 
         let table = seenMap.get(pointer) as TableType | undefined
         if (!table) {
+            // Every level of a nested table keeps a key and a value on the stack while it is
+            // walked, the first time to tell whether it is an array.
+            thread.ensureStack(READ_SLOTS)
             const arrayLength = thread.module.emscripten._wasmoon_isarray(thread.address, index)
             table = arrayLength ? new Array(arrayLength) : {}
 
@@ -44,6 +56,8 @@ class TableTypeExtension extends TypeExtension<TableType> {
         const { module, address: L } = thread
         const ownsCache = !(cache instanceof PushCache)
         let seenMap: PushCache
+        // Every level of a nested object keeps its table on the stack while its values are pushed.
+        thread.ensureStack(PUSH_SLOTS)
         if (ownsCache) {
             // One temporary table on the stack holds pushed copies for cycle/sharing resolution,
             // avoiding per-table luaL_ref/luaL_unref churn and permanent registry growth.

@@ -1,8 +1,9 @@
-import { copy } from '../marshal'
-import type LuaState from '../state'
-import type Thread from '../thread'
-import TypeExtension from '../type-extension'
-import type { LuaClass, LuaClassOptions } from '../types'
+import { copy } from '../marshal.js'
+import type LuaState from '../state.js'
+import type Thread from '../thread.js'
+import TypeExtension from '../type-extension.js'
+import type { LuaClass, LuaClassOptions } from '../types.js'
+import { isSequence } from '../utils.js'
 
 type AnyFunction = (...args: any[]) => any
 
@@ -31,8 +32,8 @@ const classNameOf = (ctor: LuaClass, options: LuaClassOptions): string => {
     return name
 }
 
-/** Where a number indexes from: an `Array` subclass is a sequence in Lua like any other array. */
-const toJsIndex = (target: unknown, key: number): number => (Array.isArray(target) ? key - 1 : key)
+/** Where a number indexes from: an `Array` or typed array subclass is a sequence in Lua like any other. */
+const toJsIndex = (target: unknown, key: number): number => (isSequence(target) ? key - 1 : key)
 
 /** The class itself in Lua: called to construct, indexed for its static members. */
 class ClassObjectExtension extends TypeExtension<LuaClass> {

@@ -1,7 +1,7 @@
-import { copy, LuaMarshalled } from './marshal'
-import type Marshaller from './marshaller'
-import type LuaModule from './module'
-import MultiReturn from './multireturn'
+import { copy, LuaMarshalled } from './marshal.js'
+import type Marshaller from './marshaller.js'
+import type LuaModule from './module.js'
+import MultiReturn from './multireturn.js'
 import {
     defaultWarnHandler,
     LUA_MULTRET,
@@ -21,9 +21,9 @@ import {
     LuaType,
     type LuaWarnHandler,
     PointerSize,
-} from './types'
-import { isEmscriptenUnwind } from './utils'
-import { limitError, settleOrInterrupt, yieldToEventLoop } from './async'
+} from './types.js'
+import { isEmscriptenUnwind } from './utils.js'
+import { limitError, settleOrInterrupt, yieldToEventLoop } from './async.js'
 
 /**
  * What the debug hook enforces while a run is on a thread: a run's {@link LuaLimits} once it has
@@ -46,6 +46,16 @@ export interface ActiveLimits {
 const INSTRUCTION_HOOK_COUNT = 1000
 
 const LUA_INTEGER_BITS = 64
+
+const TRACEBACK_HEADER = 'stack traceback:'
+
+/** LUA_MINSTACK from lua.h: the free slots a C function starts with, and a new thread a little over. */
+const LUA_MINSTACK = 20
+/**
+ * How many values are pushed without asking for the room first, which leaves the rest of
+ * {@link LUA_MINSTACK} for what pushing one of them puts on the stack on the way.
+ */
+const UNCHECKED_PUSHES = 8
 
 const NO_RESTORE = (): void => undefined
 /**
@@ -96,6 +106,14 @@ export default class Thread {
      * run again under a limit.
      */
     public hookLost = false
+    /**
+     * The {@link LuaError} a JS function last raised again in the run this thread drives, as the
+     * value it was raised with. The run that error ends continues its traceback: see {@link raise}.
+     * Kept by the run rather than by the module, where two runs taking turns would find each
+     * other's, and held weakly, since a script that catches the error leaves nothing to take it
+     * from here and the error holds on to what it was raised with.
+     */
+    private rethrown: WeakRef<LuaError> | undefined
     private closeListeners: Set<() => void> | undefined
 
     /** The limits of the run this thread is driving, as an `:await()` reads them when it parks. */
@@ -113,6 +131,9 @@ export default class Thread {
 
     public newThread(): Thread {
         this.assertNotClosed()
+        // The new thread is left on this one's stack, which the callers that keep theirs there
+        // (the threads of nested calls, most of all) would otherwise run off the end of.
+        this.ensureStack(1)
         const address = this.module.lua_newthread(this.address)
         if (!address) {
             throw new Error('lua_newthread returned a null pointer')
@@ -134,7 +155,7 @@ export default class Thread {
 
     public resetThread(): void {
         this.assertNotClosed()
-        const status = this.module.lua_resetthread(this.address)
+        const status = this.closeThread()
         if (this.hookLost) {
             this.setTop(0)
             throw new Error(
@@ -181,14 +202,20 @@ export default class Thread {
         module.writePointer(dataPointer, 0)
         const previousRun = module.activeRun
         const previousCanSuspend = module.stackCanSuspend
+        const calling = module.callingL
         module.activeRun = this
         module.stackCanSuspend = false
+        module.callingL = 0
         let result: LuaReturn
         try {
-            result = module.lua_resume(this.address, null, argCount, dataPointer)
+            // Resumed from the coroutine it is made inside of, which is what counts the two as
+            // nested: Lua, to JS, to Lua... ends in Lua's own "C stack overflow" at the depth Lua
+            // allows C calls to nest, rather than wherever the JS stack happens to run out.
+            result = module.lua_resume(this.address, this.nestedIn(calling, previousRun), argCount, dataPointer)
         } finally {
             module.activeRun = previousRun
             module.stackCanSuspend = previousCanSuspend
+            module.callingL = calling
         }
         if (result <= LuaReturn.Yield) {
             // Alive, so whatever interrupt the hook raised was caught by a pcall on the way.
@@ -264,21 +291,43 @@ export default class Thread {
      * it, and nothing closes those variables until the coroutine itself is closed.
      */
     private closePending(): void {
-        if (this.isClosed()) {
-            return
+        if (!this.isClosed()) {
+            // An error in a __close handler has nowhere to go: the run already failed with its own.
+            this.closeThread()
         }
+    }
+
+    /**
+     * `lua_closethread`, which runs the `__close` handlers of whatever the thread still has
+     * pending. Those are the script's code, run from here with JS frames under them: a run of
+     * this thread's own, which no `:await()` can suspend.
+     */
+    public closeThread(): LuaReturn {
+        this.assertNotClosed()
         const module = this.module
         const previousRun = module.activeRun
         const previousCanSuspend = module.stackCanSuspend
+        const calling = module.callingL
         module.activeRun = this
         module.stackCanSuspend = false
+        module.callingL = 0
         try {
-            // An error in a __close handler has nowhere to go: the run already failed with its own.
-            module.lua_closethread(this.address, null)
+            return module.lua_closethread(this.address, this.nestedIn(calling, previousRun))
         } finally {
             module.activeRun = previousRun
             module.stackCanSuspend = previousCanSuspend
+            module.callingL = calling
         }
+    }
+
+    /**
+     * The coroutine a resume of this one is nested in, for Lua to go on counting C calls from: the
+     * one whose call into JS this is made under, or failing that the run that was active, which is
+     * as far as a path into JS that does not say who called can be traced.
+     */
+    private nestedIn(calling: LuaAddress, previousRun: Thread | undefined): LuaAddress | null {
+        const from = calling || previousRun?.address
+        return from === undefined || from === this.address ? null : from
     }
 
     /** One close listener and promise per asynchronous entry, rather than one race per resume. */
@@ -324,18 +373,22 @@ export default class Thread {
                 this.pendingInterrupt = undefined
                 const previousCanSuspend = module.stackCanSuspend
                 const previousRun = module.activeRun
+                const calling = module.callingL
                 module.stackCanSuspend = module.jspiSupported
                 module.activeRun = this
+                module.callingL = 0
                 const entryStackPointer = module.stackSave()
                 module.writePointer(nresPointer, 0)
                 let pending: Promise<LuaReturn> | LuaReturn
                 try {
-                    pending = module.suspendableResume(this.address, null, nextArgs, nresPointer)
+                    // From the coroutine this one is started inside of, if any: see `resume`.
+                    pending = module.suspendableResume(this.address, this.nestedIn(calling, previousRun), nextArgs, nresPointer)
                 } finally {
                     // Restore the caller immediately, not when this suspended run eventually settles:
                     // a call made while it is parked then reuses the C stack rather than growing past it.
                     module.activeRun = previousRun
                     module.stackCanSuspend = previousCanSuspend
+                    module.callingL = calling
                     module.stackRestore(entryStackPointer)
                 }
 
@@ -394,7 +447,8 @@ export default class Thread {
         if (outcome.status !== 'fulfilled') {
             throw outcome.error
         }
-        const nextArgCount = this.pushReturnValues(outcome.value)
+        // A handler that answers with nothing resumes the yield with nothing, not with a nil.
+        const nextArgCount = outcome.value === undefined ? 0 : this.pushReturnValues(outcome.value)
         // A handler that answers at once would otherwise never let a timer fire.
         const pause = this.module.scheduleAsync()
         if (pause) {
@@ -405,22 +459,57 @@ export default class Thread {
     }
 
     /**
-     * Pushes a JS value onto the stack as Lua results and returns how many: nothing for `undefined`,
-     * one per element for a {@link MultiReturn}, else the single value.
-     * @param nilOnUndefined Preserve undefined as one Lua nil, as `:await()` requires.
+     * Pushes what a JS function returned onto the stack as Lua results and returns how many: one
+     * per element for a {@link MultiReturn}, else the single value. To JS every call has a value,
+     * so `undefined` is one nil rather than nothing, and `type(map:get(key))` has something to ask
+     * about.
      */
-    public pushReturnValues(value: unknown, nilOnUndefined = false): number {
-        if (value === undefined && !nilOnUndefined) {
-            return 0
-        }
+    public pushReturnValues(value: unknown): number {
         if (value instanceof MultiReturn) {
-            for (const item of value) {
-                this.pushValue(item)
+            const count = value.length
+            if (count > UNCHECKED_PUSHES) {
+                this.ensureStack(count + LUA_MINSTACK)
             }
-            return value.length
+            for (let i = 0; i < count; i++) {
+                this.pushValue(value[i])
+            }
+            return count
         }
         this.pushValue(value)
         return 1
+    }
+
+    /**
+     * Makes room for `count` more values on the stack. Lua checks nothing on a push: a C function
+     * starts with {@link LUA_MINSTACK} free slots, and whatever is pushed past the end of the stack
+     * is written over the memory that follows it.
+     */
+    public ensureStack(count: number): void {
+        if (!this.module.lua_checkstack(this.address, count)) {
+            throw new RangeError(`the Lua stack cannot grow by ${count} more values`)
+        }
+    }
+
+    /**
+     * {@link ensureStack} for the arguments of a call about to be pushed, and for what pushing each
+     * of them needs on top. Free for the few arguments nearly every call has.
+     */
+    public ensureArgumentStack(count: number): void {
+        if (count > UNCHECKED_PUSHES) {
+            this.ensureStack(count + LUA_MINSTACK)
+        }
+    }
+
+    /**
+     * Raises `error`, what a JS function threw or a promise was rejected with, in this coroutine,
+     * which is the one running. A {@link LuaError} goes back as the value it was raised with, and
+     * is remembered for the run it ends to continue its traceback from: see {@link assertOk}.
+     */
+    public raise(error: unknown): number {
+        const module = this.module
+        this.pushValue(error)
+        ;(module.activeRun ?? this).rethrown = error instanceof LuaError ? new WeakRef(error) : undefined
+        return module.lua_error(this.address)
     }
 
     /**
@@ -452,6 +541,7 @@ export default class Thread {
                 throw new TypeError(`cannot call '${name}': expected a function, got ${LuaType[type]}`)
             }
 
+            this.ensureArgumentStack(args.length)
             for (const arg of args) {
                 this.pushValue(arg)
             }
@@ -532,6 +622,10 @@ export default class Thread {
             },
             'ii',
         )
+        // What `body` reaches of the script's code (a __tostring, a finalizer) has this JS frame
+        // under it, so it cannot suspend whatever the caller could.
+        const previousCanSuspend = module.stackCanSuspend
+        module.stackCanSuspend = false
         let status: LuaReturn
         try {
             module.lua_pushcclosure(L, pointer, 0)
@@ -541,6 +635,7 @@ export default class Thread {
             status = module.lua_pcallk(L, argCount, 0, 0, 0, null)
         } finally {
             module.protectedBody = previous
+            module.stackCanSuspend = previousCanSuspend
         }
         if (thrown !== undefined) {
             throw (thrown as { error: unknown }).error
@@ -560,22 +655,82 @@ export default class Thread {
 
     /** A synchronous call, which nothing can suspend: an `:await()` reached through it is an error. */
     private pcall(argCount: number): void {
-        const module = this.module
+        const { module, address: L } = this
         this.pendingInterrupt = undefined
+        // A message handler under the function, which is what keeps the traceback: by the time
+        // the call returns its frames are unwound. Left out when the stack has no room for it.
+        const handler = module.lua_checkstack(L, 1) ? this.getTop() - argCount : 0
+        if (handler) {
+            module.lua_pushcclosure(L, this.tracebackHandlerPointer(), 0)
+            module.lua_rotate(L, handler, 1)
+        }
         const previousRun = module.activeRun
         const previousCanSuspend = module.stackCanSuspend
+        const calling = module.callingL
+        const outerTraceback = module.pcallTraceback
+        const outerRaisedByJs = module.pcallRaisedByJs
         module.activeRun = this
         module.stackCanSuspend = false
-        let result: LuaReturn
+        module.callingL = 0
+        module.pcallTraceback = undefined
+        module.pcallRaisedByJs = false
+        let status: LuaReturn
+        let traceback: string | undefined
+        let raisedByJs: boolean
         try {
-            result = module.lua_pcallk(this.address, argCount, LUA_MULTRET, 0, 0, null)
+            status = module.lua_pcallk(L, argCount, LUA_MULTRET, handler, 0, null)
         } finally {
+            traceback = module.pcallTraceback
+            raisedByJs = module.pcallRaisedByJs
             module.activeRun = previousRun
             module.stackCanSuspend = previousCanSuspend
+            module.callingL = calling
+            module.pcallTraceback = outerTraceback
+            module.pcallRaisedByJs = outerRaisedByJs
         }
         // lua_pcall puts the flag back itself, which lua_resume does not.
         this.hookLost = false
-        this.assertOk(result)
+        if (handler) {
+            // The results, or the error value, are left as a call without a handler leaves them. A
+            // state the call closed is still there to read them from: it is freed once the JS
+            // stack has unwound.
+            this.remove(handler)
+        }
+        if (status !== LuaReturn.Ok) {
+            this.fail(status, { traceback, raisedByJs })
+        }
+    }
+
+    /**
+     * The message handler of {@link pcall}: a C function made of JS, which only an error reaches.
+     * It hands what it saw to the call it is the handler of, through the module, and returns the
+     * error value as it was raised.
+     */
+    private tracebackHandlerPointer(): number {
+        const module = this.module
+        return module.sharedFunction(
+            'traceback_handler',
+            () =>
+                (L: LuaAddress): number => {
+                    // Level 0 is this handler, and level 1 the function that raised.
+                    module.pcallRaisedByJs = module.isJsFunctionAt(L, 1)
+                    const thread = module.threadFor(L)
+                    let traceback: string | undefined
+                    // Protected, since building the traceback can fail for lack of memory, and an
+                    // error in a message handler would take the place of the one being handled.
+                    const status = thread.protectedCall(() => {
+                        // One level more, for the function this body runs as.
+                        module.luaL_traceback(L, L, null, 2)
+                        traceback = module.lua_tolstring(L, -1, null)
+                    }, 0)
+                    if (status !== LuaReturn.Ok) {
+                        thread.pop()
+                    }
+                    module.pcallTraceback = traceback
+                    return 1
+                },
+            'ii',
+        )
     }
 
     public getStackValues(start = 0): MultiReturn {
@@ -633,6 +788,10 @@ export default class Thread {
                 break
             default:
                 if (value instanceof Thread) {
+                    // Two states share nothing a value could be moved through.
+                    if (value.rootThread !== this.rootThread) {
+                        throw new TypeError('a coroutine cannot be pushed to another state than its own')
+                    }
                     this.module.lua_pushthread(value.address)
                     if (value.address !== this.address) {
                         this.module.lua_xmove(value.address, this.address, 1)
@@ -691,10 +850,12 @@ export default class Thread {
         const type: LuaType = inputType ?? this.module.lua_type(this.address, index)
 
         switch (type) {
+            // A nil is what JS calls undefined: the argument that was not given, the result that
+            // was not returned, the field that is not there. A JS null is the `null` sentinel when
+            // the state injects it, and reads back as null from that.
             case LuaType.None:
-                return undefined
             case LuaType.Nil:
-                return null
+                return undefined
             case LuaType.Number: {
                 const value = this.module.lua_tonumberx(this.address, index, null)
                 // Only an integer outside the safe range can differ from its double value, so both
@@ -803,14 +964,45 @@ export default class Thread {
         // The metamethod itself is of no use here, only the value it is on, as the one argument.
         this.pop()
         module.lua_pushvalue(L, index)
+        // A coroutine that died cannot make calls, and its error value is what this is most often
+        // asked about: that one is converted on the state's own thread, which always can.
+        const caller = module.lua_status(L) > LuaReturn.Yield ? this.rootThread : this
+        const callerL = caller.address
+        if (caller !== this) {
+            caller.ensureStack(LUA_MINSTACK)
+            module.lua_xmove(L, callerL, 1)
+        }
         let str: string | undefined
-        const status = this.protectedCall(() => void (str = module.luaL_tolstring(L, 1, null)), 1)
+        const status = this.underOwnLimits(caller, () =>
+            caller.protectedCall(() => void (str = module.luaL_tolstring(callerL, 1, null)), 1),
+        )
         if (status === LuaReturn.Ok) {
             return str!
         }
         // Not converted in turn: an error value can have a __tostring that raises as well.
-        this.pop()
+        caller.pop()
         return `${module.lua_typename(L, module.lua_type(L, index))}: 0x${module.lua_topointer(L, index).toString(16)}`
+    }
+
+    /**
+     * Runs `body`, which calls the script's code on `thread`, as part of the run this thread
+     * drives: counted against its limits and stopped by them. For what a run that ended in an
+     * error still has to call somewhere else, its own coroutine being dead.
+     */
+    private underOwnLimits(thread: Thread, body: () => LuaReturn): LuaReturn {
+        if (thread === this || this.active === NO_LIMITS) {
+            return body()
+        }
+        const module = this.module
+        const previousRun = module.activeRun
+        module.activeRun = this
+        module.lua_sethook(thread.address, this.limitHookPointer(), LuaEventMasks.Count, this.hookCount)
+        try {
+            return body()
+        } finally {
+            module.activeRun = previousRun
+            thread.applyHook()
+        }
     }
 
     /**
@@ -848,9 +1040,22 @@ export default class Thread {
     }
 
     public assertOk(result: LuaReturn): void {
-        if (result === LuaReturn.Ok || result === LuaReturn.Yield) {
-            return
+        if (result !== LuaReturn.Ok && result !== LuaReturn.Yield) {
+            this.fail(result)
         }
+    }
+
+    /**
+     * Throws the error a failed call or resume left on top of the stack, as a {@link LuaError}
+     * unless it is an interrupt. Without `captured` the traceback is read off this thread, which
+     * is where a coroutine that died keeps the frames it died in; a `lua_pcall` has unwound them
+     * by the time it returns, so {@link pcall} hands over what its message handler saw instead.
+     */
+    private fail(result: LuaReturn, captured?: { traceback: string | undefined; raisedByJs: boolean }): never {
+        const { module, address: L } = this
+        // Taken whatever this error turns out to be, so that it never outlives the raise that set it.
+        const rethrown = this.rethrown?.deref()
+        this.rethrown = undefined
 
         const stackTop = this.getTop()
 
@@ -859,24 +1064,47 @@ export default class Thread {
             throw interrupt
         }
 
+        // A coroutine that died has its stack exactly as full as the error left it, and reading
+        // the error, its message and the traceback all push. With no room to grow into, the error
+        // is reported by what can be read of it in place.
+        if (!module.lua_checkstack(L, LUA_MINSTACK)) {
+            const message = stackTop > 0 && module.lua_type(L, -1) === LuaType.String ? module.lua_tolstring(L, -1, null) : undefined
+            throw new LuaError(result, message ?? `Lua Error(${LuaReturn[result]}/${result})`, { luaValue: message })
+        }
+        // An interrupt the script caught earlier is not this error. One raised from here on, by
+        // a __tostring that runs into the limits of the run, is.
+        this.pendingInterrupt = undefined
+
         // This is the default message if there's nothing on the stack.
         let luaMessage = `Lua Error(${LuaReturn[result]}/${result})`
         let luaValue: unknown
+        // Whether the value is one only the registry can give back as itself: see below.
+        let keep = false
+        let raisedTable = false
 
         if (stackTop > 0) {
             if (result === LuaReturn.ErrorMem) {
                 // If there's no memory just do a normal to string.
-                luaMessage = this.module.lua_tolstring(this.address, -1, null)
+                luaMessage = module.lua_tolstring(L, -1, null)
             } else {
+                const type = module.lua_type(L, -1)
+                raisedTable = type === LuaType.Table
                 try {
-                    luaValue = this.getValue(-1)
+                    luaValue = this.getValue(-1, type)
+                    keep = this.changedByReading(type, luaValue)
                 } catch {
                     // An unrepresentable error value must not replace the error being reported.
                     luaValue = undefined
+                    keep = true
                 }
 
                 // Calls __tostring if it exists and pushes onto the stack.
                 luaMessage = this.indexToString(-1)
+                const interrupted = this.pendingInterrupt
+                if (interrupted !== undefined) {
+                    this.pendingInterrupt = undefined
+                    throw interrupted
+                }
             }
         }
 
@@ -887,15 +1115,38 @@ export default class Thread {
             throw luaValue
         }
 
-        let traceback: string | undefined
+        let traceback = captured?.traceback
+        let reference: number | undefined
         if (result !== LuaReturn.ErrorMem) {
             try {
-                this.module.luaL_traceback(this.address, this.address, null, 1)
-                const text = this.module.lua_tolstring(this.address, -1, null)
-                if (text.trim() !== 'stack traceback:') {
-                    traceback = text
+                if (captured === undefined) {
+                    // From level 0, the frame the error was raised in: a runtime error has no
+                    // `error` function above the code that failed, the way a call to it does.
+                    module.luaL_traceback(L, L, null, 0)
+                    const text = module.lua_tolstring(L, -1, null)
+                    if (text.trim() !== TRACEBACK_HEADER) {
+                        traceback = text
+                    }
+                    this.pop(1) // pop stack trace.
                 }
-                this.pop(1) // pop stack trace.
+                // The frames of a nested call are on the thread it ran on, and all that is left of
+                // them once its error came back into Lua is the traceback of the LuaError it
+                // travelled in. So when this is that same error, still on its way out of the JS
+                // function that raised it again, its traceback goes on from where that one ends.
+                if (
+                    rethrown?.traceback !== undefined &&
+                    stackTop > 0 &&
+                    (captured === undefined
+                        ? module.lua_status(L) > LuaReturn.Yield && module.isJsFunctionAt(L, 0)
+                        : captured.raisedByJs) &&
+                    this.isRaisedValue(rethrown)
+                ) {
+                    traceback = traceback === undefined ? rethrown.traceback : rethrown.traceback + traceback.slice(TRACEBACK_HEADER.length)
+                }
+                if (keep) {
+                    module.lua_pushvalue(L, -1)
+                    reference = module.luaL_ref(L, LUA_REGISTRYINDEX)
+                }
             } catch (err) {
                 if (isEmscriptenUnwind(err)) {
                     throw err
@@ -904,7 +1155,42 @@ export default class Thread {
             }
         }
 
-        throw new LuaError(result, luaMessage, { traceback, luaValue })
+        const error = new LuaError(result, luaMessage, { traceback, luaValue })
+        if (reference !== undefined) {
+            this.marshaller.errors.keepRaised(error, reference, raisedTable)
+        }
+        throw error
+    }
+
+    /**
+     * Whether the value on top of the stack, of `type` and read into JS as `value`, would be another
+     * value pushed back: the ones an error raised again has to take from the registry to be the
+     * same. A table comes back as a copy without its metatable, a coroutine is an address that
+     * nothing keeps alive, a string that is not UTF-8 has lost its bytes, and a number can have
+     * changed between float and integer.
+     */
+    private changedByReading(type: LuaType, value: unknown): boolean {
+        switch (type) {
+            case LuaType.Table:
+            case LuaType.Thread:
+                return true
+            case LuaType.String:
+                // What decoding puts in place of each byte that is not UTF-8.
+                return (value as string).includes('\uFFFD')
+            case LuaType.Number:
+                return (this.module.lua_isinteger(this.address, -1) !== 0) !== Number.isSafeInteger(value)
+            default:
+                return false
+        }
+    }
+
+    /** Whether the value on top of the stack is the one `error` goes back into Lua as. */
+    private isRaisedValue(error: LuaError): boolean {
+        const { module, address: L } = this
+        this.pushValue(error)
+        const same = module.lua_rawequal(L, -1, -2) !== 0
+        this.pop()
+        return same
     }
 
     /**

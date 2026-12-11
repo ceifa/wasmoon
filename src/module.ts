@@ -2,11 +2,11 @@
 // lists "emscripten" in their own tsconfig `types`, so utils/reference-types.js puts a
 // `/// <reference types="emscripten" />` at the top of the emitted declarations to cover everyone
 // else. tsc drops the directive when it is written here, hence the build step.
-import LuaBindings from './bindings.gen'
-import { canSuspend, limitError, type PendingSuspend, settleOrInterrupt, type SettleOutcome, yieldToEventLoop } from './async'
-import type LuaState from './state'
-import type Thread from './thread'
-import { defaultWarnHandler, LUA_REGISTRYINDEX, type LuaAddress, LuaReturn, LuaType, type LuaWarnHandler, PointerSize } from './types'
+import LuaBindings from './bindings.gen.js'
+import { canSuspend, limitError, type PendingSuspend, settleOrInterrupt, type SettleOutcome, yieldToEventLoop } from './async.js'
+import type LuaState from './state.js'
+import type Thread from './thread.js'
+import { defaultWarnHandler, LUA_REGISTRYINDEX, type LuaAddress, LuaReturn, LuaType, type LuaWarnHandler, PointerSize } from './types.js'
 // Rolldown plugins resolve these to the version on package.json and the hash of build/glue.wasm
 import version from 'package-version'
 import wasmIntegrity from 'wasm-integrity'
@@ -61,6 +61,7 @@ export interface LuaEmscriptenModule extends EmscriptenModule {
     ENV: EnvironmentVariables
     _wasmoon_isarray: (L: LuaAddress, index: number) => number
     _realloc: (pointer: number, size: number) => number
+    _fflush: (stream: number) => number
 }
 
 /**
@@ -338,6 +339,80 @@ function mountHostDirectory(emscripten: LuaEmscriptenModule, { virtualPath, host
     emscripten.FS.mount(emscripten.NODEFS, { root: hostPath }, virtualPath)
 }
 
+/** EAGAIN as Emscripten numbers it, which is WASI's numbering rather than the host's. */
+const EAGAIN = 6
+/**
+ * A `lua_Debug` as lua.h lays it out for wasm32: nine word sized fields, then `nups` and `nparams`
+ * a byte each. Its size is 116 bytes, rounded up here.
+ */
+const LUA_DEBUG_SIZE = 128
+const LUA_DEBUG_NPARAMS = 37
+/** The longest a read or write that has to wait sleeps between two attempts, in milliseconds. */
+const MAX_RETRY_DELAY = 10
+
+/**
+ * Makes reads and writes on the host filesystem wait where the descriptor would rather not.
+ *
+ * C stdio knows nothing of a descriptor in non-blocking mode, and Node puts a pipe in it the
+ * moment it creates `process.stdout` or `process.stdin` for one. From then on a write to a pipe
+ * that is full fails with EAGAIN, which `io.write` reports and `print` does not even look at, so
+ * the output of a script piped into something slower than itself is silently cut short. A read
+ * from a pipe with nothing in it yet fails the same way, where it should wait for the input.
+ *
+ * So each one is tried again until it goes through. Node has no synchronous way to wait for a
+ * descriptor, which leaves sleeping in between: not at all at first, since a reader that keeps up
+ * makes room at once, and then a little longer each time, so that waiting on a reader that does
+ * not costs next to nothing.
+ */
+function waitOnNonBlockingDescriptors(filesystem: EmscriptenFS): void {
+    const sleeper = new Int32Array(new SharedArrayBuffer(4))
+    const waiting = <T extends (...args: any[]) => number>(operation: T): T =>
+        ((...args: any[]): number => {
+            for (let attempt = 0; ; attempt++) {
+                try {
+                    return operation.apply(filesystem, args)
+                } catch (error) {
+                    if ((error as { errno?: number } | null)?.errno !== EAGAIN) {
+                        throw error
+                    }
+                    Atomics.wait(sleeper, 0, 0, Math.min(attempt, MAX_RETRY_DELAY))
+                }
+            }
+        }) as T
+
+    filesystem.read = waiting(filesystem.read)
+    filesystem.write = waiting(filesystem.write)
+}
+
+/** The modules to flush as the process ends, held weakly: a runtime nobody keeps is collected. */
+let flushedAtExit: Set<WeakRef<LuaEmscriptenModule>> | undefined
+
+/**
+ * Has what C stdio still buffers written out as the Node process ends, as it is when a C program
+ * does: a file a script left open would otherwise end up without its last writes, or empty.
+ * Nothing else flushes them, short of closing the state or the file.
+ */
+function flushAtExit(emscripten: LuaEmscriptenModule): void {
+    if (flushedAtExit === undefined) {
+        const modules = (flushedAtExit = new Set())
+        process.on('exit', () => {
+            for (const reference of modules) {
+                try {
+                    reference.deref()?._fflush(0)
+                } catch {
+                    // Nothing to report to, and the next module still has its files to write.
+                }
+            }
+        })
+    }
+    for (const reference of flushedAtExit) {
+        if (reference.deref() === undefined) {
+            flushedAtExit.delete(reference)
+        }
+    }
+    flushedAtExit.add(new WeakRef(emscripten))
+}
+
 interface PendingResume {
     suspend: PendingSuspend
     stackPointer: number
@@ -467,6 +542,13 @@ export default class LuaModule extends LuaBindings {
         }
 
         const emscripten = await Promise.race([init({ instantiateWasm, preRun, printErr: (line) => warn(line), ...stdio }), failure])
+        if (fs === 'host') {
+            waitOnNonBlockingDescriptors(emscripten.FS)
+        }
+        // Only where a file is a real one: with `fs: 'host'`, and inside a mount.
+        if (isNode && fs !== 'none') {
+            flushAtExit(emscripten)
+        }
         return new LuaModule(emscripten, opts.onWarn, fs, mounts)
     }
 
@@ -492,7 +574,13 @@ export default class LuaModule extends LuaBindings {
     public readonly states = new Map<LuaAddress, LuaState>()
     /** The C function address shared by every closure `wasmoon_push_jsfunction` creates. */
     public jsFunctionCFunction = 0
-
+    /**
+     * What the message handler of the synchronous call in progress saw of the error it was called
+     * for: the traceback, which is gone once the call has unwound, and whether a JS function raised
+     * it. `Thread.pcall` sets these aside around the call, so one made inside another keeps its own.
+     */
+    public pcallTraceback: string | undefined
+    public pcallRaisedByJs = false
     /** The mounts that are live, so a later one can be checked against them. */
     private readonly mounts: ResolvedMount[]
 
@@ -522,6 +610,8 @@ export default class LuaModule extends LuaBindings {
     private readonly rawLuaGc: (L: LuaAddress, what: number, args: number) => number
     /** The `nresults` out parameter for {@link lua_resume}, read by `Thread.resume`. */
     public readonly resultCountScratch: number
+    /** The `lua_Debug` that {@link isJsFunctionAt} and {@link parameterCount} have Lua fill in. */
+    private readonly debugScratch: number
     /**
      * The light userdata a run interrupted by the debug hook is unwound with. Nothing but the hook
      * ever pushes this address, and no Lua object can live at it, so finding it on the stack is
@@ -544,10 +634,11 @@ export default class LuaModule extends LuaBindings {
     /** `lua_resume` wrapped in `WebAssembly.promising`, or the plain export where there is no JSPI. */
     public readonly suspendableResume: (...args: Parameters<LuaModule['lua_resume']>) => Promise<LuaReturn> | LuaReturn
     /**
-     * Set true only while a promising resume is the innermost driver on the stack, so an `:await()`
-     * knows a suspend would reach a promising boundary. A synchronous entry point (doStringSync, a
-     * JS→Lua callback) sets it false around its own call, so an await there raises an error instead
-     * of trapping.
+     * True only while nothing but wasm frames lie between a promising resume and the code that is
+     * running, so an `:await()` knows a suspend would reach the promising boundary. Whatever puts
+     * a JS frame in between sets it false for as long as that frame is there -- a synchronous entry
+     * point (doStringSync, a JS→Lua callback) around its own call, and a JS function that Lua
+     * called around itself -- so an await under one raises an error instead of trapping.
      */
     public stackCanSuspend = false
     /**
@@ -559,6 +650,12 @@ export default class LuaModule extends LuaBindings {
     public protectedBody: (() => void) | undefined
     /** The innermost Lua driver. Installed only while entering or continuing Lua. */
     public activeRun: Thread | undefined
+    /**
+     * The coroutine whose call into JS is on the stack right now, or 0 outside of one. It is what
+     * a call back into Lua is nested in, which need not be the run's own thread: a coroutine the
+     * script made is deeper in C calls than the run that resumed it.
+     */
+    public callingL: LuaAddress = 0
     private asyncSteps = 0
 
     /** Amortized fairness across all runs; the common step allocates nothing. */
@@ -606,7 +703,7 @@ export default class LuaModule extends LuaBindings {
         this.wasmoon_metatable_ptr = this.exported('wasmoon_metatable_ptr')
 
         // One scratch block for all out parameters plus the unique interrupt token address.
-        const scratch = module._malloc(5 * PointerSize)
+        const scratch = module._malloc(5 * PointerSize + LUA_DEBUG_SIZE)
         if (!scratch) {
             throw new Error('failed to allocate the scratch buffers for C out parameters')
         }
@@ -614,6 +711,7 @@ export default class LuaModule extends LuaBindings {
         this.resultCountScratch = scratch + PointerSize
         this.gcArgsScratch = scratch + 2 * PointerSize
         this.interruptToken = scratch + 4 * PointerSize
+        this.debugScratch = scratch + 5 * PointerSize
 
         this.mainStackPointer = this.stackSave()
         this.jspiSupported = canSuspend()
@@ -687,10 +785,9 @@ export default class LuaModule extends LuaBindings {
                 return suspend.thread.interruptWith(outcome.error)
             }
             if (outcome.status === 'fulfilled') {
-                return suspend.thread.pushReturnValues(outcome.value, true)
+                return suspend.thread.pushReturnValues(outcome.value)
             }
-            suspend.thread.pushValue(outcome.error || new Error('promise rejected with no error'))
-            return this.lua_error(suspend.thread.address)
+            return suspend.thread.raise(outcome.error || new Error('promise rejected with no error'))
         }, 'ii')
         this.wasmoon_set_await_hook(awaitHook, resumeHook)
     }
@@ -737,6 +834,18 @@ export default class LuaModule extends LuaBindings {
         assertMountFits(this.mounts, mount)
         mountHostDirectory(this.emscripten, mount)
         this.mounts.push(mount)
+    }
+
+    /**
+     * Writes out what C stdio still buffers: the pending writes of every file a script has open,
+     * and of stdout and stderr. Closing a file or its state does this for that file, and under Node
+     * it happens by itself as the process ends, for a runtime that is still referenced by then.
+     * Throws when a write fails, which leaves the file as far as it got.
+     */
+    public flush(): void {
+        if (this.emscripten._fflush(0) !== 0) {
+            throw new Error('failed to write out the buffered output of an open file')
+        }
     }
 
     /** The emscripten module's `FS`, which a module loaded with `fs: 'none'` does not have. */
@@ -1151,6 +1260,28 @@ export default class LuaModule extends LuaBindings {
     public getReferenceBox(L: LuaAddress, index: number, metatableName?: string): unknown {
         const userDataPointer = metatableName === undefined ? this.lua_touserdata(L, index) : this.luaL_testudata(L, index, metatableName)
         return userDataPointer ? this.getRef(this.readPointer(userDataPointer)) : undefined
+    }
+
+    /**
+     * Whether the function running at `level` of the call stack of `L` is one of the closures a JS
+     * function is pushed as. Level 0 is the function running now, or the one a dead coroutine
+     * stopped in.
+     */
+    public isJsFunctionAt(L: LuaAddress, level: number): boolean {
+        if (!this.jsFunctionCFunction || !this.lua_getstack(L, level, this.debugScratch)) {
+            return false
+        }
+        this.lua_getinfo(L, 'f', this.debugScratch)
+        const found = this.lua_tocfunction(L, -1) === this.jsFunctionCFunction
+        this.lua_pop(L, 1)
+        return found
+    }
+
+    /** The number of parameters the function at `index` declares, which is none for a C function. */
+    public parameterCount(L: LuaAddress, index: number): number {
+        this.lua_pushvalue(L, index)
+        this.lua_getinfo(L, '>u', this.debugScratch)
+        return this.heap[this.debugScratch + LUA_DEBUG_NPARAMS]
     }
 
     /** The index {@link ref} already holds for `data`, without taking a count, or undefined. */

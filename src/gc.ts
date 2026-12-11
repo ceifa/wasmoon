@@ -1,5 +1,5 @@
-import type LuaState from './state'
-import { LUA_GC_PARAMS, type LuaGcMode, type LuaGcOptions, type LuaGcParam, LuaGcWhat } from './types'
+import type LuaState from './state.js'
+import { LUA_GC_PARAMS, type LuaGcMode, type LuaGcOptions, type LuaGcParam, LuaGcWhat } from './types.js'
 
 /** The state's garbage collector, as `state.gc`: what `collectgarbage` offers, callable from JS. */
 export default class LuaGarbageCollector {

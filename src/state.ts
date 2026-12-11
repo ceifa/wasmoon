@@ -1,16 +1,16 @@
-import LuaGarbageCollector from './gc'
-import Marshaller from './marshaller'
-import type LuaModule from './module'
-import Thread from './thread'
-import ClassTypeExtension from './type-extensions/class'
-import DefinedTypeExtension from './type-extensions/defined'
-import createErrorType from './type-extensions/error'
-import createFunctionType from './type-extensions/function'
-import createNullType from './type-extensions/null'
-import createPromiseType from './type-extensions/promise'
-import createProxyType from './type-extensions/proxy'
-import createTableType from './type-extensions/table'
-import createUserdataType from './type-extensions/userdata'
+import LuaGarbageCollector from './gc.js'
+import Marshaller from './marshaller.js'
+import type LuaModule from './module.js'
+import Thread from './thread.js'
+import ClassTypeExtension from './type-extensions/class.js'
+import DefinedTypeExtension from './type-extensions/defined.js'
+import createErrorType from './type-extensions/error.js'
+import createFunctionType from './type-extensions/function.js'
+import createNullType from './type-extensions/null.js'
+import createPromiseType from './type-extensions/promise.js'
+import createProxyType from './type-extensions/proxy.js'
+import createTableType from './type-extensions/table.js'
+import createUserdataType from './type-extensions/userdata.js'
 import {
     type CreateStateOptions,
     LUA_REGISTRYINDEX,
@@ -26,7 +26,7 @@ import {
     LuaType,
     type LuaTypeDefinition,
     resolveLibraryMask,
-} from './types'
+} from './types.js'
 
 /**
  * Memory accounting for a state created with `memory.trace` or `memory.max`. Without either
@@ -431,7 +431,7 @@ export default class LuaState extends Thread {
      * Runs what `prepare` leaves on an anchored coroutine -- reusing up to a few idle ones so
      * sequential async runs skip `lua_newthread` and registry churn -- and returns its first result.
      */
-    public runAnchored(prepare: (thread: Thread) => number, options?: LuaRunOptions, nilAsUndefined = false): Promise<any> {
+    public runAnchored(prepare: (thread: Thread) => number, options?: LuaRunOptions): Promise<any> {
         if (this.isClosed()) {
             return Promise.reject(new Error('the Lua state is closed'))
         }
@@ -447,8 +447,7 @@ export default class LuaState extends Thread {
         return Thread.runDisposable(entry.thread, argCount, options).then(
             (values) => {
                 this.releaseAsyncThread(entry, false)
-                const first = values[0]
-                return nilAsUndefined ? (first ?? undefined) : first
+                return values[0]
             },
             (error) => {
                 this.releaseAsyncThread(entry, true)

@@ -1,22 +1,23 @@
-import { BoundMethod } from '../marshal'
-import type LuaState from '../state'
-import MultiReturn from '../multireturn'
-import type Thread from '../thread'
-import TypeExtension from '../type-extension'
-import { type LuaAddress, LuaType } from '../types'
-import { isEmscriptenUnwind } from '../utils'
+import { BoundMethod } from '../marshal.js'
+import type LuaState from '../state.js'
+import MultiReturn from '../multireturn.js'
+import type Thread from '../thread.js'
+import TypeExtension from '../type-extension.js'
+import { type LuaAddress, LuaType } from '../types.js'
+import { isEmscriptenUnwind, isSequence } from '../utils.js'
 
 type AnyFunction = (...args: any[]) => any
 
 /**
  * Lua indexes a JS value with the key as given, except that an array is indexed from 1 the way a
  * Lua sequence is -- which matters most for ipairs, which calls __index with 1, 2, 3... until it
- * gets nil. Only an array: on any other object a number is the property it names.
+ * gets nil. A typed array or a Buffer is a sequence like an array: `#` counts its elements, so
+ * they are numbered to match. On any other object a number is the property it names.
  */
 const toJsKey = (target: unknown, key: unknown): string | number => {
     switch (typeof key) {
         case 'number':
-            return Array.isArray(target) ? key - 1 : key
+            return isSequence(target) ? key - 1 : key
         case 'string':
             return key
         default:
@@ -43,8 +44,8 @@ class ProxyTypeExtension extends TypeExtension<any> {
             __tostring: (self: any) => self.toString?.() ?? typeof self,
             __len: (self: any) => self.length || 0,
             __pairs: (self: any) => {
-                const isArray = Array.isArray(self)
-                const keys = isArray ? self : Object.keys(self)
+                const isArray = isSequence(self)
+                const keys: ArrayLike<any> = isArray ? self : Object.keys(self)
                 let i = 0
                 // Stateful rather than stateless. First call is with nil.
                 return MultiReturn.of(
@@ -80,9 +81,10 @@ class ProxyTypeExtension extends TypeExtension<any> {
         const { module, address: L } = this.state
 
         // A function to set the metatable through, the __index itself.
-        const index = this.functionMetamethod('proxy_fn_index', (target, thread) =>
-            thread.pushReturnValues(thread.marshaller.proxies.index(target, thread.getValue(2))),
-        )
+        const index = this.functionMetamethod('proxy_fn_index', (target, thread) => {
+            thread.pushValue(thread.marshaller.proxies.index(target, thread.getValue(2)))
+            return 1
+        })
         module.lua_pushnil(L)
         module.wasmoon_push_jsfunction(L, index)
         const created = !module.lua_getmetatable(L, -1)
@@ -128,15 +130,23 @@ class ProxyTypeExtension extends TypeExtension<any> {
                     module.lua_concat(L, 2)
                     return module.lua_error(L)
                 }
+                // A JS frame on the wasm stack, like any JS function Lua calls: a getter this
+                // reaches can call back into Lua, and nothing under it can suspend.
+                const canSuspend = module.stackCanSuspend
+                const calling = module.callingL
+                module.stackCanSuspend = false
+                module.callingL = L
                 try {
                     return body(method.target, thread)
                 } catch (err) {
                     if (isEmscriptenUnwind(err)) {
                         throw err
                     }
-                    thread.pushValue(err)
+                    return thread.raise(err)
+                } finally {
+                    module.stackCanSuspend = canSuspend
+                    module.callingL = calling
                 }
-                return module.lua_error(L)
             },
             'ii',
         )
@@ -146,8 +156,13 @@ class ProxyTypeExtension extends TypeExtension<any> {
         const jsKey = toJsKey(self, key)
         const value = self[jsKey]
         if (typeof value === 'function') {
-            // A class the state knows crosses as that class, wherever it is found.
-            return this.state.marshaller.hasClass(value) ? value : this.bindMethod(self, value as AnyFunction)
+            // A class the state knows crosses as that class, wherever it is found. And a Lua
+            // function that was only stored there, `listeners[1]`, is not a method of anything: it
+            // is read back as the function it is.
+            const { marshaller } = this.state
+            return marshaller.hasClass(value) || marshaller.functions.isLuaFunction(value)
+                ? value
+                : this.bindMethod(self, value as AnyFunction)
         }
         // Lua has no `new`, and whether a function wants one cannot be told from the outside, so
         // constructing is spelled out: `Class.new(...)`.

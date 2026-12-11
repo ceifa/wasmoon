@@ -17,3 +17,15 @@ export const isPromise = (target: unknown): target is PromiseLike<unknown> => {
 export const isEmscriptenUnwind = (value: unknown): boolean => {
     return value instanceof WebAssembly.Exception
 }
+
+/**
+ * Whether a JS value is a row of numbered elements, which Lua numbers from 1: an array, or a typed
+ * array, which is what a Node `Buffer` is. A `DataView` is a view too, but has no elements, and is
+ * told apart by the element size it lacks rather than by `instanceof`, which one from another
+ * realm does not answer to.
+ */
+export const isSequence = (target: unknown): target is ArrayLike<unknown> => {
+    return (
+        Array.isArray(target) || (ArrayBuffer.isView(target) && (target as { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT !== undefined)
+    )
+}

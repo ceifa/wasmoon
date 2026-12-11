@@ -253,6 +253,44 @@ describe('Awaiting outside an async run', () => {
         expect(await state.doString('return ready:await()')).to.be.equal(1)
     })
 
+    it('is an error in a __close handler run while a synchronous call unwinds', async () => {
+        using state = await getState()
+        state.set('call', (fn) => fn())
+        const refused = 'cannot await inside a synchronous call'
+
+        // More than once: what a suspend under JS frames left behind only showed up later.
+        for (let round = 0; round < 3; round++) {
+            const [ok, failure, closed, closeFailure] = await state.doString(`
+                local closing
+                local ok, failure = pcall(call, function()
+                    local guard <close> = setmetatable({}, { __close = function()
+                        closing = { pcall(function() return Promise.resolve(1):await() end) }
+                    end })
+                    return Promise.resolve(2):await()
+                end)
+                return { ok, tostring(failure), closing[1], tostring(closing[2]) }
+            `)
+            expect(ok).to.be.false
+            expect(failure).to.include(refused)
+            expect(closed).to.be.false
+            expect(closeFailure).to.include(refused)
+        }
+        expect(await state.doString('collectgarbage() return Promise.resolve(5):await()')).to.be.equal(5)
+    })
+
+    it('is an error in the script code a JS function reaches without calling it', async () => {
+        using state = await getState()
+        // An __index on the globals is the script's code, run here with the JS function under it.
+        state.set('read', (name) => state.get(name))
+        await state.doString(`setmetatable(_G, { __index = function(_, name) return Promise.resolve(name):await() end })`)
+
+        const [ok, failure] = await state.doString(`return { pcall(read, 'missing') }`)
+        expect(ok).to.be.false
+        expect(String(failure)).to.include('cannot await inside a synchronous call')
+        // Reached from Lua alone the same metamethod awaits, with nothing but wasm to suspend.
+        expect(await state.doString('return missing')).to.be.equal('missing')
+    })
+
     it('reports a yield in a Lua function called directly from JS', async () => {
         using state = await getState()
         const fn = state.doStringSync('return function() coroutine.yield() end')
@@ -541,7 +579,7 @@ describe('async', () => {
 
     it('is not there without inject, and does not need the standard libraries', async () => {
         using plain = await getState({ inject: false })
-        expect(plain.doStringSync('return async')).to.be.equal(null)
+        expect(plain.doStringSync('return async')).to.be.equal(undefined)
 
         using bare = await getState({ libs: false })
         bare.set('later', later)

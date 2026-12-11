@@ -1,9 +1,9 @@
-import { copy, type LuaRawFunction, raw } from '../marshal'
-import type LuaState from '../state'
-import type Thread from '../thread'
-import TypeExtension from '../type-extension'
-import { isPromise } from '../utils'
-import { SUSPEND } from '../async'
+import { copy, type LuaRawFunction, raw } from '../marshal.js'
+import type LuaState from '../state.js'
+import type Thread from '../thread.js'
+import TypeExtension from '../type-extension.js'
+import { isPromise } from '../utils.js'
+import { SUSPEND } from '../async.js'
 
 /**
  * A bare thenable reaches here too, and only `then` is guaranteed on one. Adopting it into a real

@@ -35,6 +35,264 @@ describe('LuaError', () => {
     })
 })
 
+describe('Errors that cross JS on their way through Lua', () => {
+    const withEach = async (config) => {
+        const state = await getState(config)
+        state.set('each', (fn) => fn())
+        return state
+    }
+
+    it('a table raised in a callback is that table again when Lua catches it', async () => {
+        using state = await withEach()
+
+        expect(
+            await state.doString(`
+                local raised = setmetatable({ code = 7 }, { __tostring = function() return 'E7' end })
+                local ok, caught = pcall(each, function() error(raised) end)
+                return not ok and caught == raised and getmetatable(caught) ~= nil and tostring(caught) == 'E7'
+            `),
+        ).to.be.true
+    })
+
+    it('a message raised in a callback is caught as the string it was', async () => {
+        using state = await withEach()
+
+        expect(
+            await state.doString(`local ok, caught = pcall(each, function() error('boom', 0) end) return { type(caught), caught }`),
+        ).to.be.eql(['string', 'boom'])
+    })
+
+    it('a JS error thrown under a callback is caught as that error, not as a LuaError', async () => {
+        using state = await withEach()
+        const thrown = new TypeError('not that')
+        state.set('boom', () => {
+            throw thrown
+        })
+        state.set('same', (error) => error === thrown)
+
+        expect(
+            await state.doString(`local ok, caught = pcall(each, function() boom() end) return { caught.name, same(caught) }`),
+        ).to.be.eql(['TypeError', true])
+        // And it leaves Lua as the error it has been all along.
+        await expect(state.doString('each(function() boom() end)')).to.be.rejected.then((error) => {
+            expect(error.luaValue).to.be.equal(thrown)
+        })
+    })
+
+    it('a LuaError handed to Lua is the value it was raised with, whichever way it gets there', async () => {
+        using state = await withEach()
+        const error = await state.doString(`raised = { code = 7 } error(raised)`).catch((caught) => caught)
+        expect(error).to.be.instanceOf(LuaError)
+
+        // Raised again: thrown by a function, or the rejection of an awaited promise.
+        state.set('rethrow', () => {
+            throw error
+        })
+        expect(await state.doString('local ok, why = pcall(rethrow) return why == raised')).to.be.true
+        state.set('failed', Promise.reject(error))
+        expect(await state.doString('local ok, why = pcall(function() return failed:await() end) return why == raised')).to.be.true
+
+        // As a value: a global, and the argument an error handler is called with.
+        state.set('caught', error)
+        expect(await state.doString('return caught == raised')).to.be.true
+        state.set('handle', (handler) => handler(error))
+        expect(await state.doString('return handle(function(err) return err == raised and err.code end)')).to.be.equal(7)
+    })
+
+    it('the handler of a promise:catch is given the value that was raised, not the LuaError', async () => {
+        using state = await withEach()
+        // What a JS caller makes of a Lua function that fails: a promise rejected with a LuaError.
+        state.set('failing', () => state.doString(`error({ code = 404 })`))
+
+        expect(
+            await state.doString(`
+                local seen
+                failing():catch(function(err) seen = { type(err), err.code } end):await()
+                return seen
+            `),
+        ).to.be.eql(['table', 404])
+    })
+
+    it('a table raised in another state arrives as a table of its own', async () => {
+        using state = await withEach()
+        using other = await getState()
+        const error = await other.doString(`error({ code = 7 })`).catch((caught) => caught)
+
+        state.set('caught', error)
+        expect(await state.doString('return { type(caught), caught.code }')).to.be.eql(['table', 7])
+    })
+
+    it('a value that JS cannot hold as it is comes back as it was: bytes, a float, a coroutine', async () => {
+        using state = await withEach()
+
+        expect(
+            await state.doString(`
+                local ok, bytes = pcall(each, function() error(string.char(255, 0, 254), 0) end)
+                local ok, float = pcall(each, function() error(1.0) end)
+                local ok, integer = pcall(each, function() error(1) end)
+                local co = coroutine.create(function() end)
+                local ok, thread = pcall(each, function() error(co) end)
+                return { { string.byte(bytes, 1, -1) }, math.type(float), math.type(integer), thread == co }
+            `),
+        ).to.be.eql([[255, 0, 254], 'float', 'integer', true])
+    })
+
+    it('a coroutine raised in one state is not pushed into another', async () => {
+        using state = await getState()
+        using other = await getState()
+        const error = await other.doString(`error(coroutine.create(function() end))`).catch((caught) => caught)
+
+        state.set('rethrow', () => {
+            throw error
+        })
+        // The error object stands in for what this state has no way to hold.
+        expect(await state.doString('local ok, caught = pcall(rethrow) return type(caught)')).to.be.equal('userdata')
+        expect(() => state.set('thread', error.luaValue)).to.throw('another state')
+    })
+})
+
+describe('Tracebacks', () => {
+    const failure = async (run) => {
+        try {
+            await run()
+        } catch (error) {
+            return error
+        }
+        throw new Error('should not be reached')
+    }
+    const frames = (error) => error.traceback.split('\n\t').slice(1)
+
+    for (const [name, run] of [
+        ['doString', (state, code) => state.doString(code, { name: '=chunk' })],
+        ['doStringSync', (state, code) => state.doStringSync(code, { name: '=chunk' })],
+    ]) {
+        it(`${name}: a runtime error in the main chunk has the frame it happened in`, async () => {
+            using state = await getState()
+            const error = await failure(() => run(state, 'local missing\nreturn missing.field'))
+
+            expect(frames(error)).to.be.eql(['chunk:2: in main chunk'])
+            expect(error.stack).to.include(error.traceback)
+        })
+
+        it(`${name}: a call to error has the frames under it`, async () => {
+            using state = await getState()
+            const error = await failure(() => run(state, `local function fail() error('boom') end\nfail()`))
+
+            expect(error.message).to.be.equal('chunk:1: boom')
+            expect(frames(error)).to.be.eql(
+                ["[C]: in global 'error'", "chunk:1: in upvalue 'fail'", 'chunk:2: in main chunk'].map((frame) =>
+                    frame.replace("upvalue 'fail'", "local 'fail'"),
+                ),
+            )
+        })
+
+        it(`${name}: an error under a callback has the frames of every call it went through`, async () => {
+            using state = await getState()
+            state.set('each', (fn) => fn())
+            const error = await failure(() =>
+                run(
+                    state,
+                    [
+                        'local function inner() local missing; return missing.field end',
+                        'local function middle() each(inner) end',
+                        'each(middle)',
+                    ].join('\n'),
+                ),
+            )
+
+            expect(error.luaValue).to.be.equal("chunk:1: attempt to index a nil value (local 'missing')")
+            expect(frames(error)).to.be.eql([
+                'chunk:1: in function <chunk:1>',
+                "[C]: in global 'each'",
+                'chunk:2: in function <chunk:2>',
+                "[C]: in global 'each'",
+                'chunk:3: in main chunk',
+            ])
+        })
+
+        it(`${name}: an error that was caught leaves nothing in the traceback of the next`, async () => {
+            using state = await getState()
+            state.set('each', (fn) => fn())
+            const error = await failure(() =>
+                run(state, ["local function inner() error('boom', 0) end", 'pcall(each, inner)', "error('boom', 0)"].join('\n')),
+            )
+
+            expect(frames(error)).to.be.eql(["[C]: in global 'error'", 'chunk:3: in main chunk'])
+        })
+    }
+
+    it('an awaited rejection continues the traceback of the function that failed', async () => {
+        using state = await getState()
+        const error = await failure(() =>
+            state.doString(
+                ['local failing = async(function() local missing; return missing.field end)', 'return failing():await()'].join('\n'),
+                { name: '=chunk' },
+            ),
+        )
+
+        expect(frames(error)[0]).to.be.equal('chunk:1: in function <chunk:1>')
+        expect(frames(error).at(-1)).to.be.equal('chunk:2: in main chunk')
+    })
+
+    it('a syntax error has no traceback to give', async () => {
+        using state = await getState()
+        const error = await failure(() => state.doString('this is not lua'))
+
+        expect(error.traceback).to.be.undefined
+    })
+
+    it('a failed call leaves on the stack what it always did', async () => {
+        using state = await getState()
+        state.doStringSync(`function fail() error('boom') end`)
+        const top = state.getTop()
+        state.getGlobal('fail')
+
+        expect(() => state.runSync()).to.throw('boom')
+        // The error value, and nothing of what the message handler kept for the traceback.
+        expect(state.getTop()).to.be.equal(top + 1)
+        expect(state.getValue(-1)).to.include('boom')
+        state.setTop(top)
+    })
+
+    it('two runs that fail at once each keep their own frames', async () => {
+        using state = await getState()
+        state.set('each', (fn) => fn())
+        const run = (name) => failure(() => state.doString('local function inner() error("same", 0) end each(inner)', { name: `=${name}` }))
+
+        const [first, second] = await Promise.all([run('first'), run('second')])
+        expect(frames(first)).to.be.eql([
+            "[C]: in global 'error'",
+            'first:1: in function <first:1>',
+            "[C]: in global 'each'",
+            'first:1: in main chunk',
+        ])
+        expect(frames(second)).to.be.eql([
+            "[C]: in global 'error'",
+            'second:1: in function <second:1>',
+            "[C]: in global 'each'",
+            'second:1: in main chunk',
+        ])
+    })
+
+    it('a call that fails inside a __close handler leaves the traceback of the error being unwound', async () => {
+        using state = await getState()
+        state.set('each', (fn) => fn())
+        state.set('cleanup', () => {
+            try {
+                state.doStringSync('each(function() error("inner") end)', { name: '=cleanup' })
+            } catch {
+                // What the handler does about its own failure is its business.
+            }
+        })
+
+        const error = await failure(() =>
+            state.doStringSync('local guard <close> = setmetatable({}, { __close = cleanup })\nerror("outer")', { name: '=outer' }),
+        )
+        expect(error.message).to.be.equal('outer:2: outer')
+        expect(frames(error)).to.be.eql(["[C]: in global 'error'", 'outer:2: in main chunk'])
+    })
+})
+
 describe('JS errors in Lua', () => {
     const setThrow = (state, error = new Error('kaboom')) =>
         state.set('boom', () => {

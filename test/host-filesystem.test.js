@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import { readFileSync, writeFileSync, mkdirSync, existsSync, symlinkSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect } from 'chai'
@@ -330,6 +331,121 @@ describe('Host filesystem', () => {
         `)
 
         expect(result).to.be.closeTo(145.14, 0.001)
+    })
+
+    describe('in a process of its own', () => {
+        const ENTRY = new URL('../dist/index.js', import.meta.url).href
+
+        /**
+         * Runs `script`, a module that finds `state` and `lua` ready, in a Node process of its own
+         * with pipes for stdio, and resolves to what it wrote once it has exited. `input` is
+         * written to its stdin a piece at a time, and `readAfter` holds back the reading of its
+         * stdout, which is what fills the pipe.
+         */
+        const runScript = (script, { input, readAfter = 0 } = {}) =>
+            new Promise((resolve, reject) => {
+                const source = `
+                    import { LuaRuntime } from ${JSON.stringify(ENTRY)}
+                    const lua = await LuaRuntime.load({ fs: 'host' })
+                    const state = lua.createState()
+                    ${script}
+                `
+                const child = spawn(process.execPath, ['--input-type=module', '-e', source], {
+                    stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+                })
+                let stdout = ''
+                let stderr = ''
+                child.stderr.on('data', (chunk) => (stderr += chunk))
+                setTimeout(() => child.stdout.on('data', (chunk) => (stdout += chunk)), readAfter)
+                child.on('error', reject)
+                child.on('close', (code) => resolve({ code, stdout, stderr }))
+                if (input !== undefined) {
+                    const pieces = [...input]
+                    const feed = () =>
+                        pieces.length > 0 ? child.stdin.write(pieces.shift(), () => setTimeout(feed, 50)) : child.stdin.end()
+                    feed()
+                }
+            })
+
+        it('writes to a pipe that is full wait for it rather than fail', async function () {
+            this.timeout(20_000)
+            // Two megabytes, which is many times what a pipe holds.
+            const script = `
+                io.stdout:setvbuf('no')
+                local failed = 0
+                for i = 1, 20000 do
+                    if not io.stdout:write(i, ' ', ('x'):rep(100), '\\n') then failed = failed + 1 end
+                end
+                io.stderr:write('failed writes: ', failed)
+            `
+            const { code, stdout, stderr } = await runScript(
+                `
+                // Creating the stream is what puts the pipe in non-blocking mode.
+                process.stdout.write('')
+                await state.doString(${JSON.stringify(script)})
+                `,
+                { readAfter: 300 },
+            )
+
+            expect(stderr).to.be.equal('failed writes: 0')
+            expect(code).to.be.equal(0)
+            expect(stdout.split('\n')).to.have.length(20001)
+        })
+
+        it('reads from a pipe with nothing in it yet wait for the input', async function () {
+            this.timeout(20_000)
+            const { code, stdout, stderr } = await runScript(
+                `
+                // Creating the stream is what puts the pipe in non-blocking mode.
+                process.stdin.pause()
+                console.log(JSON.stringify(await state.doString("return { io.read('l'), io.read('l'), io.read('l') }")))
+                `,
+                { input: ['first\n', 'second\n'] },
+            )
+
+            expect(stderr).to.be.equal('')
+            expect(code).to.be.equal(0)
+            expect(JSON.parse(stdout)).to.be.eql(['first', 'second'])
+        })
+
+        for (const [name, ending] of [
+            ['when the process runs out of work', ''],
+            ['when the process is told to exit', 'process.exit(0)'],
+        ]) {
+            it(`a file left open is flushed ${name}`, async function () {
+                this.timeout(20_000)
+                const script = `file = io.open("${at('left-open.txt')}", "w") file:write("written")`
+                const { code, stderr } = await runScript(`
+                    await state.doString(${JSON.stringify(script)})
+                    ${ending}
+                `)
+
+                expect(stderr).to.be.equal('')
+                expect(code).to.be.equal(0)
+                expect(readFileSync(join(tempDir, 'left-open.txt'), 'utf8')).to.be.equal('written')
+            })
+        }
+    })
+
+    it('flush writes out what a file left open still buffers', async () => {
+        await state.doString(`file = io.open("${at('buffered.txt')}", "w") file:write("written")`)
+        expect(readFileSync(join(tempDir, 'buffered.txt'), 'utf8')).to.be.equal('')
+
+        lua.flush()
+        expect(readFileSync(join(tempDir, 'buffered.txt'), 'utf8')).to.be.equal('written')
+    })
+
+    it('flush throws when a write fails', async function () {
+        if (!existsSync('/dev/full')) {
+            this.skip()
+        }
+        // A runtime of its own: the file stays unwritable for as long as it is open.
+        const full = await LuaRuntime.load({ fs: 'host' })
+        using other = full.createState()
+        other.doStringSync(`file = assert(io.open("/dev/full", "w")) file:write("lost")`)
+
+        expect(() => full.flush()).to.throw('failed to write out')
+        other.doStringSync('file:close()')
     })
 
     it('mounts should be rejected, since every host path is already reachable', async () => {

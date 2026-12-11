@@ -286,6 +286,46 @@ describe('Run limits', () => {
         })
     })
 
+    it('a __close handler run for a failed call is under the limits of that call', async function () {
+        this.timeout(20_000)
+        using state = await getState()
+        state.set('call', (fn) => fn())
+
+        // Closed with the limits gone, the handler would never return.
+        await expect(
+            state.doString(
+                `
+                call(function()
+                    local guard <close> = setmetatable({}, { __close = function() entered = true while true do end end })
+                    error('failed')
+                end)
+                `,
+                { timeout: 50 },
+            ),
+        ).to.eventually.be.rejected
+        expect(await state.doString('return entered')).to.be.true
+    })
+
+    for (const [name, run] of [
+        ['doString', (state, code, limits) => state.doString(code, limits)],
+        ['doStringSync', async (state, code, limits) => state.doStringSync(code, limits)],
+    ]) {
+        it(`${name}: the __tostring of the value a run failed with is under the limits of that run`, async function () {
+            this.timeout(20_000)
+            using state = await getState()
+
+            // The message of the error is asked of the value after the run has ended.
+            await expect(
+                run(state, `error(setmetatable({}, { __tostring = function() entered = true while true do end end }))`, {
+                    timeout: 50,
+                }),
+            ).to.eventually.be.rejected
+            expect(await state.doString('return entered')).to.be.true
+            // And the state's own thread, which the message is read on, is left without the hook.
+            expect(state.doStringSync('local n = 0 for i = 1, 200000 do n = n + i end return n')).to.be.equal(20000100000)
+        })
+    }
+
     it('a thread that a limit interrupted cannot be reset', async function () {
         this.timeout(20_000)
         using state = await getState()
