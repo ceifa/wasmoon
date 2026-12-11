@@ -1,6 +1,6 @@
 {
     "name": "wasmoon",
-    "version": "1.16.0",
+    "version": "2.0.0-next.1",
     "description": "A real lua VM with JS bindings made with webassembly",
     "main": "./dist/index.js",
     "types": "./dist/index.d.ts",
