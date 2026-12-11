@@ -13,6 +13,8 @@ jobs:
               with:
                   submodules: recursive
             - uses: mymindstorm/setup-emsdk@v14
+              with:
+                  version: 4.0.1
             - name: Use Node.js 22.x
               uses: actions/setup-node@v4
               with:

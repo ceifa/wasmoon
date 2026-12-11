@@ -515,6 +515,43 @@ describe('Engine', () => {
         await expect(engine.global.run(0, { timeout: 5 })).eventually.to.be.rejectedWith('thread timeout exceeded')
     })
 
+    it('run with a timeout removes its hook function when it finishes', async () => {
+        const engine = await getEngine()
+        const module = engine.global.lua.module
+        const addFunction = mock.method(module, 'addFunction')
+        const removeFunction = mock.method(module, 'removeFunction')
+
+        try {
+            for (let i = 0; i < 10; i++) {
+                const thread = engine.global.newThread()
+                thread.loadString('return 1')
+                expect(await thread.run(0, { timeout: 1000 })).to.deep.equal([1])
+                thread.close()
+                engine.global.pop()
+            }
+
+            expect(addFunction.mock.callCount()).to.equal(10)
+            expect(removeFunction.mock.callCount()).to.equal(10)
+        } finally {
+            addFunction.mock.restore()
+            removeFunction.mock.restore()
+        }
+    })
+
+    it('timeout still applies after a previous run with a timeout', async () => {
+        const engine = await getEngine()
+        const thread = engine.global.newThread()
+
+        thread.loadString('return 1')
+        await thread.run(0, { timeout: 1000 })
+
+        thread.loadString(`
+            local i = 0
+            while true do i = i + 1 end
+        `)
+        await expect(thread.run(0, { timeout: 5 })).eventually.to.be.rejectedWith('thread timeout exceeded')
+    })
+
     it('overwrite lib function', async () => {
         const engine = await getEngine()
 
@@ -806,13 +843,13 @@ describe('Engine', () => {
 
     it('lots of doString calls should succeed', async () => {
         const engine = await getEngine()
-        const length = 10000;
+        const length = 10000
 
         for (let i = 0; i < length; i++) {
-            const a = Math.floor(Math.random() * 100);
-            const b = Math.floor(Math.random() * 100);
-            const result = await engine.doString(`return ${a} + ${b};`);
-            expect(result).to.equal(a + b);
+            const a = Math.floor(Math.random() * 100)
+            const b = Math.floor(Math.random() * 100)
+            const result = await engine.doString(`return ${a} + ${b};`)
+            expect(result).to.equal(a + b)
         }
     })
 })
