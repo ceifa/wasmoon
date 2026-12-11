@@ -69,11 +69,9 @@ anything else is indexed by the key given. Create the state with `objects: 'copy
 copied into a plain Lua table instead.
 
 A method read off a proxy is called on the object it was read from, whichever way the call is
-written: `set:add(1)` and `set.add(1)` are both `set.add(1)` to JS. The receiver that a `:` passes
-is not an argument, and an argument written out is one even when it is the object itself, so
-`set.add(set)` adds the set to itself. A call whose form Lua cannot tell (through a local, through
-`pcall(set.add, set)`, or of a function picked by an `and` or an `or`) is taken for a method call, as
-it would be for a Lua method.
+written: `set:add(1)` and `set.add(1)` are both `set.add(1)` to JS. A first argument that is the
+object itself is taken for the receiver a `:` passes, which Lua does not tell from one written
+out: `set.add(set)` is `set.add()`, and a set is added to itself with `set:add(set)`.
 
 An error exposes its `message`, `name`, `stack` and whatever it carries as own properties (`code`,
 `cause`, ...), and nothing inherited.
@@ -332,8 +330,8 @@ Both minified, and wasmoon counted as its JS plus `glue.wasm`:
 
 |             | wasmoon           | fengari |
 | ----------- | ----------------- | ------- |
-| **plain**   | 308kB (112 + 196) | 228kB   |
-| **gzipped** | 130kB (35 + 95)   | 74kB    |
+| **plain**   | 307kB (113 + 194) | 228kB   |
+| **gzipped** | 130kB (36 + 94)   | 74kB    |
 
 Almost all of wasmoon's weight is the wasm, which is a separate file: it is fetched in parallel
 with your JS rather than parsed as part of it, and it caches on its own across releases of your app.

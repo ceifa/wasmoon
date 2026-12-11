@@ -171,103 +171,49 @@ describe('nil and undefined', () => {
 })
 
 describe('Proxied methods', () => {
-    it('an argument that is the receiver is passed when the call is written with a dot', async () => {
-        using state = await getState()
-        const set = new Set()
-        state.set('set', set)
-
-        await state.doString('set.add(set)')
-        expect(set.has(set)).to.be.true
-        expect(await state.doString('return set:has(set)')).to.be.true
-        expect(await state.doString('return set.has(set)')).to.be.true
-    })
+    const target = { count: (...args) => args.length }
 
     it('the receiver of a call written with a colon is not an argument', async () => {
         using state = await getState()
-        const target = { count: (...args) => args.length }
         state.set('target', target)
 
         expect(await state.doString('return target:count()')).to.be.equal(0)
+        expect(await state.doString('return target:count(1)')).to.be.equal(1)
         expect(await state.doString('return target:count(target)')).to.be.equal(1)
         expect(await state.doString('return target.count()')).to.be.equal(0)
-        expect(await state.doString('return target.count(target)')).to.be.equal(1)
-        expect(await state.doString('return target.count(target, target:count())')).to.be.equal(2)
-        expect(await state.doString('return target["count"](target)')).to.be.equal(1)
+        expect(await state.doString('return target.count(1)')).to.be.equal(1)
     })
 
-    it('a call whose form Lua cannot tell is a method call', async () => {
+    it('a first argument that is the object itself is taken for the receiver, however the call is written', async () => {
         using state = await getState()
-        const target = { count: (...args) => args.length }
+        const set = new Set()
         state.set('target', target)
+        state.set('set', set)
 
+        expect(await state.doString('return target.count(target)')).to.be.equal(0)
+        expect(await state.doString('return target.count(target, 1)')).to.be.equal(1)
         expect(await state.doString('return select(2, pcall(target.count, target))')).to.be.equal(0)
         expect(await state.doString('local count = target.count return count(target)')).to.be.equal(0)
-        expect(await state.doString('local count = target.count return count(target, 1)')).to.be.equal(1)
+
+        // So an object is passed to its own method with a colon.
+        await state.doString('set:add(set)')
+        expect(set.has(set)).to.be.true
+        expect(await state.doString('return set:has(set)')).to.be.true
     })
 
-    // Named after wasmoon_called_with_dot in src/native/wasmoon.c, which reads the form of a call
-    // off the bytecode. A method call has two encodings, and the second is the same instruction a
-    // field access is: this is what notices when the Lua code generator changes either of them.
-    it('wasmoon_called_with_dot tells the two forms apart in both encodings of a method call', async () => {
+    // Lua tells a method call from a field access only where it compiles one with OP_SELF, which
+    // takes the name from the first 256 constants of the function and as a short string. Past
+    // either limit `object:name()` is the same instructions as `object.name(object)`, so going by
+    // how the call was written would hand these the receiver as an argument.
+    it('a method call is one wherever in a function it is, and whatever its name', async () => {
         using state = await getState()
-        const target = {
-            count: (...args) => args.length,
-            // Past LUAI_MAXSHORTLEN, which is what a method name has to fit in for OP_SELF.
-            aMethodWithANameTooLongToBeAShortStringInLua: (...args) => args.length,
-            self: () => target,
-        }
-        state.set('target', target)
-
-        const cases = [
-            ['target:count()', 0],
-            ['target.count(target)', 1],
-            ['target:count(target)', 1],
-            ['target:count(1 and target or 2)', 1],
-            ['target.count(target, 1 or 2)', 2],
-            ['target:self():count()', 0],
-            ['target:self().count(target)', 1],
-            ['target:aMethodWithANameTooLongToBeAShortStringInLua()', 0],
-            ['target.aMethodWithANameTooLongToBeAShortStringInLua(target)', 1],
-            ['(function() local t = target return t:count() end)()', 0],
-            ['(function() local t = target return t.count(t) end)()', 1],
-            ['(function() local t, k = target, "count" return t[k](t) end)()', 1],
-            // What a lowered method call looks like, short of where its name is held.
-            ['(function() local t, k = target, "count" if true then local a, b = 1, t end return t[k](t) end)()', 1],
-            ['(function() return target:count() end)()', 0],
-            ['(function() return target.count(target) end)()', 1],
-        ]
-        // Enough constants ahead of the call that its names are past the 256 an operand can index.
+        const named = { ...target, aMethodWithANameTooLongToBeAShortStringInLua: (...args) => args.length }
+        state.set('target', named)
         const constants = Array.from({ length: 300 }, (_, index) => `_ = "constant ${index}"`).join(' ')
 
-        for (const prefix of ['', constants]) {
-            for (const [call, expected] of cases) {
-                expect(state.doStringSync(`${prefix}\nreturn ${call}`), `${prefix ? 'with many constants: ' : ''}${call}`).to.be.equal(
-                    expected,
-                )
-            }
-        }
-    })
-})
-
-describe('Proxied methods, by how the function was reached', () => {
-    const count = async (code) => {
-        using state = await getState()
-        state.set('target', { count: (...args) => args.length })
-        return state.doStringSync(code)
-    }
-
-    it('an index into a named vararg is an index like any other', async () => {
-        expect(await count('local function f(...a) return a[1](target) end return f(target.count)')).to.be.equal(1)
-        expect(await count('local function f(...a) local t = a return t[1](target) end return f(target.count)')).to.be.equal(1)
-    })
-
-    it('a function chosen by an and or an or is called as one held in a local', async () => {
-        // Which arm ran is not something the call site says, so neither reads as a field access.
-        expect(await count('local f, yes = target.count, true return (yes and f or target.count)(target)')).to.be.equal(0)
-        expect(await count('local f, yes = target.count, false return (yes and f or target.count)(target)')).to.be.equal(0)
-        // A choice among the arguments is no choice of function.
-        expect(await count('local yes = true return target.count(yes and target or nil)')).to.be.equal(1)
-        expect(await count('local yes = false return yes or target.count(target)')).to.be.equal(1)
+        expect(state.doStringSync(`${constants}\nreturn target:count()`)).to.be.equal(0)
+        expect(state.doStringSync(`${constants}\nreturn target:count(1)`)).to.be.equal(1)
+        expect(state.doStringSync('return target:aMethodWithANameTooLongToBeAShortStringInLua(1)')).to.be.equal(1)
     })
 })
 
@@ -293,7 +239,6 @@ describe('Typed arrays', () => {
 
         expect(await state.doString('return { buffer[1], buffer[#buffer] }')).to.be.eql([97, 99])
         expect(await state.doString('return buffer:equals(buffer)')).to.be.true
-        expect(await state.doString('return buffer.equals(buffer)')).to.be.true
     })
 
     it('a DataView is not a sequence', async () => {

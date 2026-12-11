@@ -341,6 +341,12 @@ function mountHostDirectory(emscripten: LuaEmscriptenModule, { virtualPath, host
 
 /** EAGAIN as Emscripten numbers it, which is WASI's numbering rather than the host's. */
 const EAGAIN = 6
+/**
+ * A `lua_Debug` as lua.h lays it out for wasm32: nine word sized fields, then `nups` and `nparams`
+ * a byte each. Its size is 116 bytes, rounded up here.
+ */
+const LUA_DEBUG_SIZE = 128
+const LUA_DEBUG_NPARAMS = 37
 /** The longest a read or write that has to wait sleeps between two attempts, in milliseconds. */
 const MAX_RETRY_DELAY = 10
 
@@ -561,25 +567,20 @@ export default class LuaModule extends LuaBindings {
     /** `lua_setglobal` likewise, returning the status. An error takes the place of the value. */
     declare public wasmoon_setglobal: (L: LuaAddress, name: string) => LuaReturn
     declare public wasmoon_push_jsfunction: (L: LuaAddress, callHook: number) => void
-    /** The reference index boxed by the JS function at `idx`, or 0 for any other value. */
-    declare public wasmoon_jsfunction_ref: (L: LuaAddress, idx: number) => number
-    /** Whether the JS function running at `L` was called as `object.name(...)` or `name(...)`. */
-    declare public wasmoon_called_with_dot: (L: LuaAddress) => number
-    /** `luaL_ref` of the function at `idx`, writing how many parameters it declares to `nparams`. */
-    declare public wasmoon_ref_function: (L: LuaAddress, idx: number, nparams: number) => number
-    /** Whether `L` is a coroutine that died of an error a JS function raised. */
-    declare public wasmoon_raised_by_jsfunction: (L: LuaAddress) => number
-    /**
-     * `lua_pcall` with a message handler that keeps the traceback. On an error it returns the
-     * status, plus 0x100 when a JS function raised it, and leaves the traceback or nil under the
-     * error value.
-     */
-    declare public wasmoon_pcall: (L: LuaAddress, nargs: number, nresults: number) => number
     declare public wasmoon_push_cached: (L: LuaAddress, cacheRef: number, index: number, expectedType: LuaType) => number
     declare public wasmoon_metatable_ptr: (L: LuaAddress, idx: number) => LuaAddress
 
     /** Live states on this runtime, keyed by main thread address. */
     public readonly states = new Map<LuaAddress, LuaState>()
+    /** The C function address shared by every closure `wasmoon_push_jsfunction` creates. */
+    public jsFunctionCFunction = 0
+    /**
+     * What the message handler of the synchronous call in progress saw of the error it was called
+     * for: the traceback, which is gone once the call has unwound, and whether a JS function raised
+     * it. `Thread.pcall` sets these aside around the call, so one made inside another keeps its own.
+     */
+    public pcallTraceback: string | undefined
+    public pcallRaisedByJs = false
     /** The mounts that are live, so a later one can be checked against them. */
     private readonly mounts: ResolvedMount[]
 
@@ -609,6 +610,8 @@ export default class LuaModule extends LuaBindings {
     private readonly rawLuaGc: (L: LuaAddress, what: number, args: number) => number
     /** The `nresults` out parameter for {@link lua_resume}, read by `Thread.resume`. */
     public readonly resultCountScratch: number
+    /** The `lua_Debug` that {@link isJsFunctionAt} and {@link parameterCount} have Lua fill in. */
+    private readonly debugScratch: number
     /**
      * The light userdata a run interrupted by the debug hook is unwound with. Nothing but the hook
      * ever pushes this address, and no Lua object can live at it, so finding it on the stack is
@@ -696,16 +699,11 @@ export default class LuaModule extends LuaBindings {
         this.wasmoon_getglobal = this.wrapWithStringArguments(this.exported('wasmoon_getglobal'), 'nns')
         this.wasmoon_setglobal = this.wrapWithStringArguments(this.exported('wasmoon_setglobal'), 'nns')
         this.wasmoon_push_jsfunction = this.exported('wasmoon_push_jsfunction')
-        this.wasmoon_jsfunction_ref = this.exported('wasmoon_jsfunction_ref')
-        this.wasmoon_called_with_dot = this.exported('wasmoon_called_with_dot')
-        this.wasmoon_ref_function = this.exported('wasmoon_ref_function')
-        this.wasmoon_raised_by_jsfunction = this.exported('wasmoon_raised_by_jsfunction')
-        this.wasmoon_pcall = this.exported('wasmoon_pcall')
         this.wasmoon_push_cached = this.exported('wasmoon_push_cached')
         this.wasmoon_metatable_ptr = this.exported('wasmoon_metatable_ptr')
 
         // One scratch block for all out parameters plus the unique interrupt token address.
-        const scratch = module._malloc(5 * PointerSize)
+        const scratch = module._malloc(5 * PointerSize + LUA_DEBUG_SIZE)
         if (!scratch) {
             throw new Error('failed to allocate the scratch buffers for C out parameters')
         }
@@ -713,6 +711,7 @@ export default class LuaModule extends LuaBindings {
         this.resultCountScratch = scratch + PointerSize
         this.gcArgsScratch = scratch + 2 * PointerSize
         this.interruptToken = scratch + 4 * PointerSize
+        this.debugScratch = scratch + 5 * PointerSize
 
         this.mainStackPointer = this.stackSave()
         this.jspiSupported = canSuspend()
@@ -1261,6 +1260,28 @@ export default class LuaModule extends LuaBindings {
     public getReferenceBox(L: LuaAddress, index: number, metatableName?: string): unknown {
         const userDataPointer = metatableName === undefined ? this.lua_touserdata(L, index) : this.luaL_testudata(L, index, metatableName)
         return userDataPointer ? this.getRef(this.readPointer(userDataPointer)) : undefined
+    }
+
+    /**
+     * Whether the function running at `level` of the call stack of `L` is one of the closures a JS
+     * function is pushed as. Level 0 is the function running now, or the one a dead coroutine
+     * stopped in.
+     */
+    public isJsFunctionAt(L: LuaAddress, level: number): boolean {
+        if (!this.jsFunctionCFunction || !this.lua_getstack(L, level, this.debugScratch)) {
+            return false
+        }
+        this.lua_getinfo(L, 'f', this.debugScratch)
+        const found = this.lua_tocfunction(L, -1) === this.jsFunctionCFunction
+        this.lua_pop(L, 1)
+        return found
+    }
+
+    /** The number of parameters the function at `index` declares, which is none for a C function. */
+    public parameterCount(L: LuaAddress, index: number): number {
+        this.lua_pushvalue(L, index)
+        this.lua_getinfo(L, '>u', this.debugScratch)
+        return this.heap[this.debugScratch + LUA_DEBUG_NPARAMS]
     }
 
     /** The index {@link ref} already holds for `data`, without taking a count, or undefined. */

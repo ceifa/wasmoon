@@ -27,8 +27,6 @@ end`
 
 const UPVALUE_INDEX = LUA_REGISTRYINDEX - 1
 
-/** What the call hook answers with for a function that returned undefined: see src/native/wasmoon.c. */
-const ONE_NIL = -2
 /** What it answers with to have the stack suspended on the promise an `:await()` stashed. */
 const SUSPENDED = -1
 
@@ -93,8 +91,15 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
     /** What the function at `index` was pushed for, if a JS value was pushed as it. */
     private jsFunctionAt(L: LuaAddress, index: number): unknown {
         const module = this.state.module
-        const boxed = module.wasmoon_jsfunction_ref(L, index)
-        return boxed ? module.getRef(boxed) : undefined
+        if (!module.jsFunctionCFunction || module.lua_tocfunction(L, index) !== module.jsFunctionCFunction) {
+            return undefined
+        }
+        module.lua_getupvalue(L, index, 1)
+        // The debug library can put anything in the upvalue of a C function, and only a userdata
+        // is read as the box.
+        const reference = module.lua_type(L, -1) === LuaType.Userdata ? module.getReferenceBox(L, -1) : undefined
+        module.lua_pop(L, 1)
+        return reference
     }
 
     private unref(func: number): void {
@@ -111,7 +116,7 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
         if (this.functionWrapper) {
             return this.functionWrapper
         }
-        const { module } = this.state
+        const { module, address: L } = this.state
         this.functionWrapper = module.sharedFunction(
             'js_function',
             () => (calledL: LuaAddress) => {
@@ -144,10 +149,8 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
                         const args = []
                         for (let i = 1; i <= argsQuantity; i++) {
                             const value = calledThread.getValue(i)
-                            // The receiver of a `:` call, which is not an argument. Lua is asked how
-                            // the call was written only when it could be one: `set.add(set)` passes
-                            // the same value as `set:add()`, and means something else.
-                            if (i !== 1 || value !== self || module.wasmoon_called_with_dot(calledL)) {
+                            // The receiver of a `:` call. The method is called on `self` either way.
+                            if (i !== 1 || value !== self) {
                                 args.push(value)
                             }
                         }
@@ -167,7 +170,7 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
                         throw new Error('a js_function upvalue does not hold a function reference')
                     }
 
-                    return result === undefined ? ONE_NIL : calledThread.pushReturnValues(result)
+                    return calledThread.pushReturnValues(result)
                 } catch (err) {
                     if (isEmscriptenUnwind(err)) {
                         throw err
@@ -180,6 +183,12 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
             },
             'ii',
         )
+        if (!module.jsFunctionCFunction) {
+            module.lua_pushnil(L)
+            module.wasmoon_push_jsfunction(L, this.functionWrapper)
+            module.jsFunctionCFunction = module.lua_tocfunction(L, -1)
+            module.lua_pop(L, 1)
+        }
         return this.functionWrapper
     }
 
@@ -275,8 +284,10 @@ export class FunctionTypeExtension extends TypeExtension<FunctionType> {
         }
         // A reference to the function, which is what keeps it alive for as long as JS can call it,
         // and the number of parameters it declares.
-        const func = module.wasmoon_ref_function(L, index, module.resultCountScratch)
-        const parameterCount = module.readPointer(module.resultCountScratch)
+        module.lua_pushvalue(L, index)
+        const func = module.luaL_ref(L, LUA_REGISTRYINDEX)
+        // A value that is only callable, through a __call, declares none.
+        const parameterCount = module.lua_type(L, index) === LuaType.Function ? module.parameterCount(L, index) : 0
 
         const jsFunc = (...args: any[]): any => {
             this.assertCallable()

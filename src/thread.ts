@@ -48,10 +48,6 @@ const INSTRUCTION_HOOK_COUNT = 1000
 const LUA_INTEGER_BITS = 64
 
 const TRACEBACK_HEADER = 'stack traceback:'
-/** The bits of what `wasmoon_pcall` returns that are the status. Above them is the raised-by-JS flag. */
-const PCALL_STATUS_MASK = 0xff
-const PCALL_RAISED_BY_JS = 0x100
-const PCALL_UNHANDLED = 0x200
 
 /** LUA_MINSTACK from lua.h: the free slots a C function starts with, and a new thread a little over. */
 const LUA_MINSTACK = 20
@@ -671,35 +667,80 @@ export default class Thread {
     private pcall(argCount: number): void {
         const { module, address: L } = this
         this.pendingInterrupt = undefined
+        // A message handler under the function, which is what keeps the traceback: by the time
+        // the call returns its frames are unwound. Left out when the stack has no room for it.
+        const handler = module.lua_checkstack(L, 1) ? this.getTop() - argCount : 0
+        if (handler) {
+            module.lua_pushcclosure(L, this.tracebackHandlerPointer(), 0)
+            module.lua_rotate(L, handler, 1)
+        }
         const previousRun = module.activeRun
         const previousCanSuspend = module.stackCanSuspend
         const calling = module.callingL
+        const outerTraceback = module.pcallTraceback
+        const outerRaisedByJs = module.pcallRaisedByJs
         module.activeRun = this
         module.stackCanSuspend = false
         module.callingL = 0
-        let outcome: number
+        module.pcallTraceback = undefined
+        module.pcallRaisedByJs = false
+        let status: LuaReturn
+        let traceback: string | undefined
+        let raisedByJs: boolean
         try {
-            outcome = module.wasmoon_pcall(L, argCount, LUA_MULTRET)
+            status = module.lua_pcallk(L, argCount, LUA_MULTRET, handler, 0, null)
         } finally {
+            traceback = module.pcallTraceback
+            raisedByJs = module.pcallRaisedByJs
             module.activeRun = previousRun
             module.stackCanSuspend = previousCanSuspend
             module.callingL = calling
+            module.pcallTraceback = outerTraceback
+            module.pcallRaisedByJs = outerRaisedByJs
         }
         // lua_pcall puts the flag back itself, which lua_resume does not.
         this.hookLost = false
-        if (outcome === LuaReturn.Ok) {
-            return
+        if (handler) {
+            // The results, or the error value, are left as a call without a handler leaves them. A
+            // state the call closed is still there to read them from: it is freed once the JS
+            // stack has unwound.
+            this.remove(handler)
         }
+        if (status !== LuaReturn.Ok) {
+            this.fail(status, { traceback, raisedByJs })
+        }
+    }
 
-        // What the message handler saw is under the error value, which is put back on its own: a
-        // caller that looks at the stack after a failure finds what it always did. A call that had
-        // no room for a handler left the error value alone.
-        let traceback: string | undefined
-        if ((outcome & PCALL_UNHANDLED) === 0) {
-            traceback = module.lua_type(L, -2) === LuaType.String ? module.lua_tolstring(L, -2, null) : undefined
-            this.remove(-2)
-        }
-        this.fail(outcome & PCALL_STATUS_MASK, { traceback, raisedByJs: (outcome & PCALL_RAISED_BY_JS) !== 0 })
+    /**
+     * The message handler of {@link pcall}: a C function made of JS, which only an error reaches.
+     * It hands what it saw to the call it is the handler of, through the module, and returns the
+     * error value as it was raised.
+     */
+    private tracebackHandlerPointer(): number {
+        const module = this.module
+        return module.sharedFunction(
+            'traceback_handler',
+            () =>
+                (L: LuaAddress): number => {
+                    // Level 0 is this handler, and level 1 the function that raised.
+                    module.pcallRaisedByJs = module.isJsFunctionAt(L, 1)
+                    const thread = module.threadFor(L)
+                    let traceback: string | undefined
+                    // Protected, since building the traceback can fail for lack of memory, and an
+                    // error in a message handler would take the place of the one being handled.
+                    const status = thread.protectedCall(() => {
+                        // One level more, for the function this body runs as.
+                        module.luaL_traceback(L, L, null, 2)
+                        traceback = module.lua_tolstring(L, -1, null)
+                    }, 0)
+                    if (status !== LuaReturn.Ok) {
+                        thread.pop()
+                    }
+                    module.pcallTraceback = traceback
+                    return 1
+                },
+            'ii',
+        )
     }
 
     public getStackValues(start = 0): MultiReturn {
@@ -1105,7 +1146,9 @@ export default class Thread {
                 if (
                     rethrown?.traceback !== undefined &&
                     stackTop > 0 &&
-                    (captured === undefined ? module.wasmoon_raised_by_jsfunction(L) !== 0 : captured.raisedByJs) &&
+                    (captured === undefined
+                        ? module.lua_status(L) > LuaReturn.Yield && module.isJsFunctionAt(L, 0)
+                        : captured.raisedByJs) &&
                     this.isRaisedValue(rethrown)
                 ) {
                     traceback = traceback === undefined ? rethrown.traceback : rethrown.traceback + traceback.slice(TRACEBACK_HEADER.length)
